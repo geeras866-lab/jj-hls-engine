@@ -100,6 +100,9 @@ def sb_headers():
 
 
 def get_active_worker_url():
+    env_url = os.environ.get("STREAM_WORKER_URL", "").strip().rstrip("/")
+    if env_url:
+        return env_url
     try:
         r = requests.get(
             f"{SUPABASE_URL}/rest/v1/cf_accounts?select=stream_url,is_active&order=is_active.desc,created_at.asc&limit=5",
@@ -210,7 +213,6 @@ def calc_target_dimensions(src_w, src_h, max_w, max_h):
     if src_h > src_w:
         max_w, max_h = max_h, max_w
 
-    # Never upscale beyond source dimensions
     if src_w <= max_w and src_h <= max_h:
         out_w = (src_w // 2) * 2
         out_h = (src_h // 2) * 2
@@ -456,13 +458,6 @@ def main():
                 f"Space low in {dst_acc['id']}: projected {projected/(1024**3):.2f} GB / 10 GB. Choose another B2 account."
             )
 
-        deleted_old = False
-        try:
-            src_s3.delete_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
-            deleted_old = True
-        except Exception as e:
-            print("Delete old MP4 warning:", e)
-
         base_no_ext = os.path.splitext(FILE_KEY)[0]
         hls_prefix = f"hls/{base_no_ext}"
 
@@ -485,29 +480,31 @@ def main():
             header + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>0%</b> (0/{total_files} files • 0.0 MB / {fmt_mb(total_up_bytes)})",
         )
 
-        try:
-            for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
-                ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
-                dst_s3.upload_file(
-                    full_p,
-                    dst_acc["bucket_name"],
-                    key,
-                    ExtraArgs={"ContentType": ctype},
+        for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
+            ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
+            dst_s3.upload_file(
+                full_p,
+                dst_acc["bucket_name"],
+                key,
+                ExtraArgs={"ContentType": ctype},
+            )
+            done_up_bytes += fsize
+            now = time.time()
+            if now - last_edit >= 5 or i == total_files:
+                pct = int((done_up_bytes / max(1, total_up_bytes)) * 100)
+                edit_tg(
+                    status_msg_id,
+                    header
+                    + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>{pct}%</b> ({i}/{total_files} files • {fmt_mb(done_up_bytes)} / {fmt_mb(total_up_bytes)})",
                 )
-                done_up_bytes += fsize
-                now = time.time()
-                if now - last_edit >= 5 or i == total_files:
-                    pct = int((done_up_bytes / max(1, total_up_bytes)) * 100)
-                    edit_tg(
-                        status_msg_id,
-                        header
-                        + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>{pct}%</b> ({i}/{total_files} files • {fmt_mb(done_up_bytes)} / {fmt_mb(total_up_bytes)})",
-                    )
-                    last_edit = now
-        except Exception as up_err:
-            if deleted_old and os.path.exists(local_mp4):
-                src_s3.upload_file(local_mp4, src_acc["bucket_name"], FILE_KEY)
-            raise up_err
+                last_edit = now
+
+        old_status = "Deleted"
+        try:
+            src_s3.delete_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
+        except Exception as e:
+            print("Delete old MP4 warning:", e)
+            old_status = f"Kept ({e})"
 
         stream_id = f"{dst_acc['id']}/{hls_prefix}/master.m3u8"
         q_list = ", ".join(done_q)
@@ -518,7 +515,7 @@ def main():
             f"🎬 <b>Source:</b> <code>{FILE_KEY}</code> ({src_w}x{src_h})\n"
             f"🎚️ <b>Qualities:</b> {q_list}\n"
             f"📦 <b>Bucket:</b> <b>{dst_acc['id']}</b> (Free: {free_gb:.2f} GB)\n"
-            f"🗑️ <b>Old MP4:</b> Deleted\n\n"
+            f"🗑️ <b>Old MP4:</b> {old_status}\n\n"
             f"🆔 <b>Stream File ID:</b>\n<code>{stream_id}</code>"
         )
         if free_gb < 1.5:
