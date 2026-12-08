@@ -13,7 +13,6 @@ from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
 SUPABASE_SERVICE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
 BOT_MASTER_KEY = os.environ["BOT_MASTER_KEY"]
-STREAM_WORKER_URL = os.environ.get("STREAM_WORKER_URL", "").strip().rstrip("/")
 APP_SECRET = os.environ.get("APP_SECRET", "").strip()
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
 
@@ -22,7 +21,6 @@ DST_B2_ID = os.environ["DST_B2_ID"].strip().lower()
 FILE_KEY = os.environ["FILE_KEY"].strip().lstrip("/")
 TG_CHAT_ID = os.environ["TG_CHAT_ID"].strip()
 
-# 4 balanced qualities (no upscaling, 10GB B2 friendly)
 PROFILES = [
     {"name": "1080p", "height": 1080, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
     {"name": "720p",  "height": 720,  "v_bitrate": "950k",  "a_bitrate": "96k",  "bw": 1060000},
@@ -59,14 +57,35 @@ def decrypt_vault_text(packed):
         return s
 
 
-def get_b2_account(b2_id):
-    headers = {
+def sb_headers():
+    return {
         "apikey": SUPABASE_SERVICE_KEY,
         "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
     }
+
+
+def get_active_worker_url():
+    try:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/cf_accounts?select=stream_url,is_active&order=is_active.desc,created_at.asc&limit=5",
+            headers=sb_headers(),
+            timeout=15,
+        )
+        r.raise_for_status()
+        rows = r.json() or []
+        for row in rows:
+            u = (row.get("stream_url") or "").strip().rstrip("/")
+            if u:
+                return u
+    except Exception as e:
+        print("Active CF URL lookup warning:", e)
+    return ""
+
+
+def get_b2_account(b2_id):
     r = requests.get(
         f"{SUPABASE_URL}/rest/v1/b2_accounts?id=eq.{quote(b2_id)}&select=*&limit=1",
-        headers=headers,
+        headers=sb_headers(),
         timeout=15,
     )
     r.raise_for_status()
@@ -137,6 +156,7 @@ def main():
     dst_acc = get_b2_account(DST_B2_ID)
     src_s3 = make_s3(src_acc)
     dst_s3 = make_s3(dst_acc)
+    active_worker_url = get_active_worker_url()
 
     os.makedirs("work", exist_ok=True)
     local_mp4 = "work/input.mp4"
@@ -150,12 +170,12 @@ def main():
     )
 
     try:
-        # 1. Download via Stream Worker if configured (saves B2 download bandwidth), else S3
+        # 1. Download via active Cloudflare Stream Worker if available (saves B2 download cap)
         downloaded = False
-        if STREAM_WORKER_URL and APP_SECRET:
+        if active_worker_url and APP_SECRET:
             try:
                 tok_res = requests.get(
-                    f"{STREAM_WORKER_URL}/get-token",
+                    f"{active_worker_url}/get-token",
                     params={"file": f"{src_acc['id']}/{FILE_KEY}"},
                     headers={"X-App-Key": APP_SECRET},
                     timeout=20,
@@ -191,7 +211,6 @@ def main():
             p_dir = os.path.join(out_dir, pname)
             os.makedirs(p_dir, exist_ok=True)
 
-            # Force SDR bt709 & yuv420p so Dolby Vision / HDR never turns green/purple
             vf_filter = (
                 f"scale=-2:{p['height']}:flags=lanczos,"
                 f"format=yuv420p,colorspace=all=bt709:iall=bt709:fast=1"
@@ -236,7 +255,7 @@ def main():
                 f"Space low in {dst_acc['id']}: projected {projected/(1024**3):.2f} GB / 10 GB. Choose another B2 account."
             )
 
-        # 4. Delete old MP4 first so near-full 9.36GB buckets don't overflow
+        # 4. Delete old MP4 first so near-full buckets don't overflow
         deleted_old = False
         try:
             src_s3.delete_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
