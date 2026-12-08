@@ -24,11 +24,15 @@ TG_CHAT_ID = os.environ["TG_CHAT_ID"].strip()
 TG_MSG_ID = os.environ.get("TG_MSG_ID", "").strip()
 
 PROFILES = [
-    {"name": "1080p", "height": 1080, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
-    {"name": "720p",  "height": 720,  "v_bitrate": "950k",  "a_bitrate": "96k",  "bw": 1060000},
-    {"name": "480p",  "height": 480,  "v_bitrate": "450k",  "a_bitrate": "64k",  "bw": 520000},
-    {"name": "Data_Saver_240p", "height": 240, "v_bitrate": "160k", "a_bitrate": "48k", "bw": 215000},
+    {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1800, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
+    {"name": "720p",            "max_w": 1280, "max_h": 720,  "min_long": 1200, "v_bitrate": "950k",  "a_bitrate": "96k",  "bw": 1060000},
+    {"name": "480p",            "max_w": 854,  "max_h": 480,  "min_long": 800,  "v_bitrate": "450k",  "a_bitrate": "64k",  "bw": 520000},
+    {"name": "Data_Saver_240p", "max_w": 426,  "max_h": 240,  "min_long": 0,    "v_bitrate": "160k",  "a_bitrate": "48k",  "bw": 215000},
 ]
+
+
+def fmt_mb(b):
+    return f"{b / (1024 * 1024):.1f} MB"
 
 
 def send_tg(text):
@@ -60,7 +64,11 @@ def edit_tg(msg_id, text):
             },
             timeout=15,
         )
+        if r.status_code == 429:
+            return msg_id
         if r.status_code != 200:
+            if "message is not modified" in r.text:
+                return msg_id
             return send_tg(text)
     except Exception as e:
         print("TG edit error:", e)
@@ -171,19 +179,59 @@ def get_bucket_bytes(s3, bucket):
 
 
 def probe_video(path):
-    cmd = ["ffprobe", "-v", "error", "-show_streams", "-of", "json", path]
+    cmd = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
     out = subprocess.check_output(cmd).decode("utf-8")
-    streams = json.loads(out).get("streams", [])
+    data = json.loads(out)
+    streams = data.get("streams", [])
+    fmt = data.get("format", {})
+    duration = float(fmt.get("duration") or 0.0)
+    width = 0
     height = 0
     has_audio = False
     for s in streams:
-        if s.get("codec_type") == "video" and s.get("height"):
-            height = max(height, int(s["height"]))
+        if s.get("codec_type") == "video":
+            w = int(s.get("width") or 0)
+            h = int(s.get("height") or 0)
+            if w * h > width * height:
+                width, height = w, h
+            if duration <= 0 and s.get("duration"):
+                try:
+                    duration = float(s["duration"])
+                except Exception:
+                    pass
         elif s.get("codec_type") == "audio":
             has_audio = True
-    if height == 0:
-        raise RuntimeError("Invalid video stream (height=0)")
-    return height, has_audio
+    if width == 0 or height == 0:
+        raise RuntimeError("Invalid video stream (width/height=0)")
+    return width, height, has_audio, duration
+
+
+def calc_target_dimensions(src_w, src_h, max_w, max_h):
+    if src_h > src_w:
+        max_w, max_h = max_h, max_w
+
+    # Never upscale beyond source dimensions
+    if src_w <= max_w and src_h <= max_h:
+        out_w = (src_w // 2) * 2
+        out_h = (src_h // 2) * 2
+        return max(2, out_w), max(2, out_h)
+
+    ratio = min(max_w / float(src_w), max_h / float(src_h))
+    out_w = int(round((src_w * ratio) / 2.0) * 2)
+    out_h = int(round((src_h * ratio) / 2.0) * 2)
+    return max(2, out_w), max(2, out_h)
+
+
+def parse_ffmpeg_time(t_str):
+    if not t_str or t_str == "N/A":
+        return -1.0
+    try:
+        parts = t_str.split(":")
+        if len(parts) == 3:
+            return int(parts[0]) * 3600 + int(parts[1]) * 60 + float(parts[2])
+    except Exception:
+        pass
+    return -1.0
 
 
 def get_dir_bytes(path):
@@ -207,7 +255,7 @@ def main():
         f"📦 Source: <b>{src_acc['id']}</b> → Target: <b>{dst_acc['id']}</b>\n\n"
     )
     status_msg_id = int(TG_MSG_ID) if TG_MSG_ID.isdigit() else None
-    status_msg_id = edit_tg(status_msg_id, header + "🔍 Verifying B2 S3 storage...")
+    status_msg_id = edit_tg(status_msg_id, header + "🔍 Verifying B2 S3 storage... <b>0%</b>")
 
     dst_used_before = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
     print(f"S3 verified: {dst_acc['id']} ({dst_acc['endpoint']}) used={dst_used_before/(1024**3):.2f} GB")
@@ -218,7 +266,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     try:
-        edit_tg(status_msg_id, header + "⬇️ <b>Step 1/3:</b> Downloading source video...")
+        edit_tg(status_msg_id, header + "⬇️ <b>Step 1/3:</b> Downloading source video... <b>0%</b>")
 
         downloaded = False
         if active_worker_url and APP_SECRET:
@@ -234,21 +282,68 @@ def main():
                     if dl_url:
                         with requests.get(dl_url, stream=True, timeout=180) as r:
                             if r.status_code == 200:
+                                total_dl = int(r.headers.get("content-length") or 0)
+                                done_dl = 0
+                                last_dl_edit = 0.0
                                 with open(local_mp4, "wb") as f:
                                     for chunk in r.iter_content(chunk_size=1024 * 1024):
                                         if chunk:
                                             f.write(chunk)
+                                            done_dl += len(chunk)
+                                            now = time.time()
+                                            if now - last_dl_edit >= 5:
+                                                if total_dl > 0:
+                                                    dl_pct = min(99, int((done_dl / total_dl) * 100))
+                                                    edit_tg(
+                                                        status_msg_id,
+                                                        header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{dl_pct}%</b> ({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
+                                                    )
+                                                else:
+                                                    edit_tg(
+                                                        status_msg_id,
+                                                        header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{fmt_mb(done_dl)}</b>",
+                                                    )
+                                                last_dl_edit = now
                                 downloaded = True
             except Exception as e:
                 print("Worker download fallback to S3:", e)
 
         if not downloaded:
-            src_s3.download_file(src_acc["bucket_name"], FILE_KEY, local_mp4)
+            total_dl = 0
+            try:
+                head = src_s3.head_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
+                total_dl = int(head.get("ContentLength") or 0)
+            except Exception:
+                pass
+
+            dl_state = {"done": 0, "last": 0.0}
+
+            def s3_dl_cb(bytes_amount):
+                dl_state["done"] += bytes_amount
+                now = time.time()
+                if now - dl_state["last"] >= 5:
+                    if total_dl > 0:
+                        dl_pct = min(99, int((dl_state["done"] / total_dl) * 100))
+                        edit_tg(
+                            status_msg_id,
+                            header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{dl_pct}%</b> ({fmt_mb(dl_state['done'])} / {fmt_mb(total_dl)})",
+                        )
+                    else:
+                        edit_tg(
+                            status_msg_id,
+                            header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{fmt_mb(dl_state['done'])}</b>",
+                        )
+                    dl_state["last"] = now
+
+            src_s3.download_file(src_acc["bucket_name"], FILE_KEY, local_mp4, Callback=s3_dl_cb)
 
         orig_size = os.path.getsize(local_mp4)
-        src_height, has_audio = probe_video(local_mp4)
+        edit_tg(status_msg_id, header + f"⬇️ <b>Step 1/3:</b> Downloaded <b>100%</b> ({fmt_mb(orig_size)})")
 
-        selected = [p for p in PROFILES if p["height"] <= src_height + 20]
+        src_w, src_h, has_audio, duration = probe_video(local_mp4)
+        long_side = max(src_w, src_h)
+
+        selected = [p for p in PROFILES if long_side >= p["min_long"]]
         if not selected:
             selected = [PROFILES[-1]]
 
@@ -258,17 +353,22 @@ def main():
 
         for idx, p in enumerate(selected, start=1):
             pname = p["name"]
+            out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"])
             done_txt = f"\n✅ Done: {', '.join(done_q)}" if done_q else ""
+            base_overall = int(((idx - 1) / total_q) * 100)
+
             edit_tg(
                 status_msg_id,
-                header + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({idx}/{total_q})...{done_txt}",
+                header
+                + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({out_w}x{out_h}) ({idx}/{total_q}) — <b>0%</b>\n"
+                + f"📊 <b>Overall Encode:</b> {base_overall}%{done_txt}",
             )
 
             p_dir = os.path.join(out_dir, pname)
             os.makedirs(p_dir, exist_ok=True)
 
             vf_filter = (
-                f"scale=-2:{p['height']}:flags=lanczos,"
+                f"scale={out_w}:{out_h}:flags=lanczos,"
                 f"format=yuv420p,colorspace=all=bt709:iall=bt709:fast=1"
             )
             cmd = [
@@ -288,16 +388,56 @@ def main():
                 "-hls_time", "10",
                 "-hls_playlist_type", "vod",
                 "-hls_segment_filename", os.path.join(p_dir, "seg_%03d.ts"),
+                "-progress", "pipe:1",
+                "-nostats",
                 os.path.join(p_dir, "index.m3u8"),
             ]
-            subprocess.run(cmd, check=True)
 
-            w = int(round((p["height"] * 16 / 9) / 2) * 2)
+            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+            last_enc_edit = 0.0
+            cur_pct = 0
+            tail_logs = []
+
+            for raw_line in proc.stdout:
+                line = raw_line.strip()
+                if not line:
+                    continue
+                tail_logs.append(line)
+                if len(tail_logs) > 25:
+                    tail_logs.pop(0)
+                if line.startswith("out_time="):
+                    sec = parse_ffmpeg_time(line.split("=", 1)[1].strip())
+                    if duration > 0 and sec >= 0:
+                        cur_pct = min(99, int((sec / duration) * 100))
+                    now = time.time()
+                    if now - last_enc_edit >= 5:
+                        overall_pct = int((((idx - 1) + (cur_pct / 100.0)) / total_q) * 100)
+                        edit_tg(
+                            status_msg_id,
+                            header
+                            + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({out_w}x{out_h}) ({idx}/{total_q}) — <b>{cur_pct}%</b>\n"
+                            + f"📊 <b>Overall Encode:</b> {overall_pct}%{done_txt}",
+                        )
+                        last_enc_edit = now
+
+            ret = proc.wait()
+            if ret != 0:
+                raise RuntimeError(f"FFmpeg failed ({pname}): " + " | ".join(tail_logs[-5:]))
+
             master_lines.append(
-                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={w}x{p["height"]},NAME="{pname}"'
+                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={out_w}x{out_h},NAME="{pname}"'
             )
             master_lines.append(f"{pname}/index.m3u8")
             done_q.append(pname)
+
+            done_overall = int((idx / total_q) * 100)
+            edit_tg(
+                status_msg_id,
+                header
+                + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({idx}/{total_q}) — <b>100%</b>\n"
+                + f"📊 <b>Overall Encode:</b> {done_overall}%\n"
+                + f"✅ Done: {', '.join(done_q)}",
+            )
 
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
@@ -323,16 +463,26 @@ def main():
         hls_prefix = f"hls/{base_no_ext}"
 
         upload_list = []
+        total_up_bytes = 0
         for root, _, files in os.walk(out_dir):
             for fname in files:
                 full_p = os.path.join(root, fname)
                 rel_p = os.path.relpath(full_p, out_dir).replace("\\", "/")
-                upload_list.append((full_p, f"{hls_prefix}/{rel_p}", fname))
+                fsize = os.path.getsize(full_p)
+                total_up_bytes += fsize
+                upload_list.append((full_p, f"{hls_prefix}/{rel_p}", fname, fsize))
 
         total_files = len(upload_list)
+        done_up_bytes = 0
         last_edit = 0.0
+
+        edit_tg(
+            status_msg_id,
+            header + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>0%</b> (0/{total_files} files • 0.0 MB / {fmt_mb(total_up_bytes)})",
+        )
+
         try:
-            for i, (full_p, key, fname) in enumerate(upload_list, start=1):
+            for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
                 ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
                 dst_s3.upload_file(
                     full_p,
@@ -340,12 +490,14 @@ def main():
                     key,
                     ExtraArgs={"ContentType": ctype},
                 )
+                done_up_bytes += fsize
                 now = time.time()
-                if now - last_edit >= 8 or i == total_files:
-                    pct = int((i / total_files) * 100)
+                if now - last_edit >= 5 or i == total_files:
+                    pct = int((done_up_bytes / max(1, total_up_bytes)) * 100)
                     edit_tg(
                         status_msg_id,
-                        header + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>{pct}%</b> ({i}/{total_files} files)",
+                        header
+                        + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>{pct}%</b> ({i}/{total_files} files • {fmt_mb(done_up_bytes)} / {fmt_mb(total_up_bytes)})",
                     )
                     last_edit = now
         except Exception as up_err:
@@ -358,8 +510,8 @@ def main():
         free_gb = max(0.0, 10.0 - (projected / (1024**3)))
 
         msg = (
-            f"✅ <b>HLS Ready!</b>\n\n"
-            f"🎬 <b>Source:</b> <code>{FILE_KEY}</code>\n"
+            f"✅ <b>HLS Ready! (100%)</b>\n\n"
+            f"🎬 <b>Source:</b> <code>{FILE_KEY}</code> ({src_w}x{src_h})\n"
             f"🎚️ <b>Qualities:</b> {q_list}\n"
             f"📦 <b>Bucket:</b> <b>{dst_acc['id']}</b> (Free: {free_gb:.2f} GB)\n"
             f"🗑️ <b>Old MP4:</b> Deleted\n\n"
