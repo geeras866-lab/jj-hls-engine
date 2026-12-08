@@ -1,0 +1,44 @@
+name: Smart HLS Converter
+
+on:
+  workflow_dispatch:
+    inputs:
+      src_b2_id:
+        required: true
+        type: string
+      dst_b2_id:
+        required: true
+        type: string
+      file_key:
+        required: true
+        type: string
+      tg_chat_id:
+        required: true
+        type: string
+
+jobs:
+  convert:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install FFmpeg
+        run: sudo apt-get update && sudo apt-get install -y ffmpeg
+
+      - name: Install Python dependencies
+        run: pip install boto3 requests cryptography
+
+      - name: Run Smart HLS Conversion
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          BOT_MASTER_KEY: ${{ secrets.BOT_MASTER_KEY }}
+          STREAM_WORKER_URL: ${{ secrets.STREAM_WORKER_URL }}
+          APP_SECRET: ${{ secrets.APP_SECRET }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          SRC_B2_ID: ${{ github.event.inputs.src_b2_id }}
+          DST_B2_ID: ${{ github.event.inputs.dst_b2_id }}
+          FILE_KEY: ${{ github.event.inputs.file_key }}
+          TG_CHAT_ID: ${{ github.event.inputs.tg_chat_id }}
+        run: python hls_convert.py
