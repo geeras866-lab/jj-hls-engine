@@ -1,5 +1,6 @@
 import os
 import json
+import time
 import base64
 import hashlib
 import shutil
@@ -20,6 +21,7 @@ SRC_B2_ID = os.environ["SRC_B2_ID"].strip().lower()
 DST_B2_ID = os.environ["DST_B2_ID"].strip().lower()
 FILE_KEY = os.environ["FILE_KEY"].strip().lstrip("/")
 TG_CHAT_ID = os.environ["TG_CHAT_ID"].strip()
+TG_MSG_ID = os.environ.get("TG_MSG_ID", "").strip()
 
 PROFILES = [
     {"name": "1080p", "height": 1080, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
@@ -31,13 +33,38 @@ PROFILES = [
 
 def send_tg(text):
     try:
-        requests.post(
+        r = requests.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
             json={"chat_id": TG_CHAT_ID, "text": text, "parse_mode": "HTML", "disable_web_page_preview": True},
             timeout=15,
         )
+        if r.status_code == 200:
+            return r.json().get("result", {}).get("message_id")
     except Exception as e:
         print("TG notify error:", e)
+    return None
+
+
+def edit_tg(msg_id, text):
+    if not msg_id:
+        return send_tg(text)
+    try:
+        r = requests.post(
+            f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
+            json={
+                "chat_id": TG_CHAT_ID,
+                "message_id": int(msg_id),
+                "text": text,
+                "parse_mode": "HTML",
+                "disable_web_page_preview": True,
+            },
+            timeout=15,
+        )
+        if r.status_code != 200:
+            return send_tg(text)
+    except Exception as e:
+        print("TG edit error:", e)
+    return msg_id
 
 
 def decrypt_vault_text(packed):
@@ -174,6 +201,14 @@ def main():
     dst_s3 = make_s3(dst_acc)
     active_worker_url = get_active_worker_url()
 
+    header = (
+        f"🎬 <b>HLS Converter</b>\n"
+        f"📄 File: <code>{FILE_KEY}</code>\n"
+        f"📦 Source: <b>{src_acc['id']}</b> → Target: <b>{dst_acc['id']}</b>\n\n"
+    )
+    status_msg_id = int(TG_MSG_ID) if TG_MSG_ID.isdigit() else None
+    status_msg_id = edit_tg(status_msg_id, header + "🔍 Verifying B2 S3 storage...")
+
     # Fail-fast S3 check before spending time on FFmpeg
     dst_used_before = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
     print(f"S3 verified: {dst_acc['id']} ({dst_acc['endpoint']}) used={dst_used_before/(1024**3):.2f} GB")
@@ -183,13 +218,9 @@ def main():
     out_dir = "work/hls"
     os.makedirs(out_dir, exist_ok=True)
 
-    send_tg(
-        f"⏳ <b>HLS Conversion Started</b>\n"
-        f"📄 File: <code>{FILE_KEY}</code>\n"
-        f"📦 Source: <b>{src_acc['id']}</b> → Target: <b>{dst_acc['id']}</b>"
-    )
-
     try:
+        edit_tg(status_msg_id, header + "⬇️ <b>Step 1/3:</b> Downloading source video...")
+
         # 1. Download via active Cloudflare Stream Worker if available (saves B2 download cap)
         downloaded = False
         if active_worker_url and APP_SECRET:
@@ -203,7 +234,7 @@ def main():
                 if tok_res.status_code == 200:
                     dl_url = tok_res.json().get("url")
                     if dl_url:
-                        with requests.get(dl_url, stream=True, timeout=60) as r:
+                        with requests.get(dl_url, stream=True, timeout=180) as r:
                             if r.status_code == 200:
                                 with open(local_mp4, "wb") as f:
                                     for chunk in r.iter_content(chunk_size=1024 * 1024):
@@ -226,8 +257,17 @@ def main():
 
         # 2. Transcode to SDR H.264 + AAC compatible HLS segments
         master_lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
-        for p in selected:
+        total_q = len(selected)
+        done_q = []
+
+        for idx, p in enumerate(selected, start=1):
             pname = p["name"]
+            done_txt = f"\n✅ Done: {', '.join(done_q)}" if done_q else ""
+            edit_tg(
+                status_msg_id,
+                header + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({idx}/{total_q})...{done_txt}",
+            )
+
             p_dir = os.path.join(out_dir, pname)
             os.makedirs(p_dir, exist_ok=True)
 
@@ -237,6 +277,7 @@ def main():
             )
             cmd = [
                 "ffmpeg", "-y", "-i", local_mp4,
+                "-sn",
                 "-vf", vf_filter,
                 "-c:v", "libx264", "-preset", "superfast", "-profile:v", "main",
                 "-b:v", p["v_bitrate"], "-maxrate", p["v_bitrate"], "-bufsize", p["v_bitrate"],
@@ -260,6 +301,7 @@ def main():
                 f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={w}x{p["height"]},NAME="{pname}"'
             )
             master_lines.append(f"{pname}/index.m3u8")
+            done_q.append(pname)
 
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
@@ -283,29 +325,43 @@ def main():
         except Exception as e:
             print("Delete old MP4 warning:", e)
 
-        # 5. Upload HLS files
+        # 5. Upload HLS files with live percentage updates
         base_no_ext = os.path.splitext(FILE_KEY)[0]
         hls_prefix = f"hls/{base_no_ext}"
+
+        upload_list = []
+        for root, _, files in os.walk(out_dir):
+            for fname in files:
+                full_p = os.path.join(root, fname)
+                rel_p = os.path.relpath(full_p, out_dir).replace("\\", "/")
+                upload_list.append((full_p, f"{hls_prefix}/{rel_p}", fname))
+
+        total_files = len(upload_list)
+        last_edit = 0.0
         try:
-            for root, _, files in os.walk(out_dir):
-                for fname in files:
-                    full_p = os.path.join(root, fname)
-                    rel_p = os.path.relpath(full_p, out_dir).replace("\\", "/")
-                    key = f"{hls_prefix}/{rel_p}"
-                    ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
-                    dst_s3.upload_file(
-                        full_p,
-                        dst_acc["bucket_name"],
-                        key,
-                        ExtraArgs={"ContentType": ctype},
+            for i, (full_p, key, fname) in enumerate(upload_list, start=1):
+                ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
+                dst_s3.upload_file(
+                    full_p,
+                    dst_acc["bucket_name"],
+                    key,
+                    ExtraArgs={"ContentType": ctype},
+                )
+                now = time.time()
+                if now - last_edit >= 8 or i == total_files:
+                    pct = int((i / total_files) * 100)
+                    edit_tg(
+                        status_msg_id,
+                        header + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>{pct}%</b> ({i}/{total_files} files)",
                     )
+                    last_edit = now
         except Exception as up_err:
             if deleted_old and os.path.exists(local_mp4):
                 src_s3.upload_file(local_mp4, src_acc["bucket_name"], FILE_KEY)
             raise up_err
 
         stream_id = f"{dst_acc['id']}/{hls_prefix}/master.m3u8"
-        q_list = ", ".join([p["name"] for p in selected])
+        q_list = ", ".join(done_q)
         free_gb = max(0.0, 10.0 - (projected / (1024**3)))
 
         msg = (
@@ -319,10 +375,10 @@ def main():
         if free_gb < 1.5:
             msg += f"\n\n⚠️ <b>Low Space Alert:</b> <b>{dst_acc['id']}</b> lo {free_gb:.2f} GB matrame free undi!"
 
-        send_tg(msg)
+        edit_tg(status_msg_id, msg)
 
     except Exception as e:
-        send_tg(f"❌ <b>HLS Failed</b>\nFile: <code>{FILE_KEY}</code>\nError: <code>{str(e)}</code>")
+        edit_tg(status_msg_id, header + f"❌ <b>HLS Failed</b>\nError: <code>{str(e)}</code>")
         raise
     finally:
         shutil.rmtree("work", ignore_errors=True)
