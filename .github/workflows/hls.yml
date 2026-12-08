@@ -15,6 +15,10 @@ on:
       tg_chat_id:
         required: true
         type: string
+      tg_msg_id:
+        required: false
+        default: ""
+        type: string
 
 jobs:
   convert:
@@ -41,4 +45,5 @@ jobs:
           DST_B2_ID: ${{ github.event.inputs.dst_b2_id }}
           FILE_KEY: ${{ github.event.inputs.file_key }}
           TG_CHAT_ID: ${{ github.event.inputs.tg_chat_id }}
+          TG_MSG_ID: ${{ github.event.inputs.tg_msg_id }}
         run: python hls_convert.py
