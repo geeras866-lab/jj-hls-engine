@@ -209,7 +209,6 @@ def main():
     status_msg_id = int(TG_MSG_ID) if TG_MSG_ID.isdigit() else None
     status_msg_id = edit_tg(status_msg_id, header + "🔍 Verifying B2 S3 storage...")
 
-    # Fail-fast S3 check before spending time on FFmpeg
     dst_used_before = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
     print(f"S3 verified: {dst_acc['id']} ({dst_acc['endpoint']}) used={dst_used_before/(1024**3):.2f} GB")
 
@@ -221,7 +220,6 @@ def main():
     try:
         edit_tg(status_msg_id, header + "⬇️ <b>Step 1/3:</b> Downloading source video...")
 
-        # 1. Download via active Cloudflare Stream Worker if available (saves B2 download cap)
         downloaded = False
         if active_worker_url and APP_SECRET:
             try:
@@ -250,12 +248,10 @@ def main():
         orig_size = os.path.getsize(local_mp4)
         src_height, has_audio = probe_video(local_mp4)
 
-        # No upscaling
         selected = [p for p in PROFILES if p["height"] <= src_height + 20]
         if not selected:
             selected = [PROFILES[-1]]
 
-        # 2. Transcode to SDR H.264 + AAC compatible HLS segments
         master_lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
         total_q = len(selected)
         done_q = []
@@ -306,7 +302,6 @@ def main():
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
 
-        # 3. Check 10GB B2 free limit before replacing
         hls_size = get_dir_bytes(out_dir)
         dst_used = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
         same_bucket = src_acc["id"] == dst_acc["id"]
@@ -317,7 +312,6 @@ def main():
                 f"Space low in {dst_acc['id']}: projected {projected/(1024**3):.2f} GB / 10 GB. Choose another B2 account."
             )
 
-        # 4. Delete old MP4 first so near-full buckets don't overflow
         deleted_old = False
         try:
             src_s3.delete_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
@@ -325,7 +319,6 @@ def main():
         except Exception as e:
             print("Delete old MP4 warning:", e)
 
-        # 5. Upload HLS files with live percentage updates
         base_no_ext = os.path.splitext(FILE_KEY)[0]
         hls_prefix = f"hls/{base_no_ext}"
 
