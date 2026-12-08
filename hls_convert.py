@@ -82,6 +82,22 @@ def get_active_worker_url():
     return ""
 
 
+def get_b2_s3_endpoint(key_id, app_key):
+    auth_str = base64.b64encode(f"{key_id}:{app_key}".encode("utf-8")).decode("utf-8")
+    r = requests.get(
+        "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+        headers={"Authorization": f"Basic {auth_str}"},
+        timeout=20,
+    )
+    if r.status_code != 200:
+        raise RuntimeError(f"B2 Auth failed ({r.status_code}): {r.text}")
+    data = r.json()
+    s3_url = (data.get("s3ApiUrl") or "").strip()
+    if not s3_url:
+        raise RuntimeError("B2 authorize response missing s3ApiUrl")
+    return s3_url
+
+
 def get_b2_account(b2_id):
     r = requests.get(
         f"{SUPABASE_URL}/rest/v1/b2_accounts?id=eq.{quote(b2_id)}&select=*&limit=1",
@@ -96,7 +112,7 @@ def get_b2_account(b2_id):
     key_id = decrypt_vault_text(row.get("key_id"))
     app_key = decrypt_vault_text(row.get("app_key"))
     bucket_name = decrypt_vault_text(row.get("bucket_name"))
-    endpoint = decrypt_vault_text(row.get("endpoint") or "s3.us-east-005.backblazeb2.com")
+    endpoint = get_b2_s3_endpoint(key_id, app_key)
     return {
         "id": row["id"],
         "key_id": key_id,
@@ -158,6 +174,10 @@ def main():
     dst_s3 = make_s3(dst_acc)
     active_worker_url = get_active_worker_url()
 
+    # Fail-fast S3 check before spending time on FFmpeg
+    dst_used_before = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
+    print(f"S3 verified: {dst_acc['id']} ({dst_acc['endpoint']}) used={dst_used_before/(1024**3):.2f} GB")
+
     os.makedirs("work", exist_ok=True)
     local_mp4 = "work/input.mp4"
     out_dir = "work/hls"
@@ -218,7 +238,7 @@ def main():
             cmd = [
                 "ffmpeg", "-y", "-i", local_mp4,
                 "-vf", vf_filter,
-                "-c:v", "libx264", "-preset", "veryfast", "-profile:v", "main",
+                "-c:v", "libx264", "-preset", "superfast", "-profile:v", "main",
                 "-b:v", p["v_bitrate"], "-maxrate", p["v_bitrate"], "-bufsize", p["v_bitrate"],
                 "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
             ]
