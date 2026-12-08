@@ -24,10 +24,10 @@ TG_CHAT_ID = os.environ["TG_CHAT_ID"].strip()
 TG_MSG_ID = os.environ.get("TG_MSG_ID", "").strip()
 
 PROFILES = [
-    {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1800, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
-    {"name": "720p",            "max_w": 1280, "max_h": 720,  "min_long": 1200, "v_bitrate": "950k",  "a_bitrate": "96k",  "bw": 1060000},
-    {"name": "480p",            "max_w": 854,  "max_h": 480,  "min_long": 800,  "v_bitrate": "450k",  "a_bitrate": "64k",  "bw": 520000},
-    {"name": "Data_Saver_240p", "max_w": 426,  "max_h": 240,  "min_long": 0,    "v_bitrate": "160k",  "a_bitrate": "48k",  "bw": 215000},
+    {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1600, "min_short": 960, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
+    {"name": "720p",            "max_w": 1280, "max_h": 720,  "min_long": 1100, "min_short": 650, "v_bitrate": "950k",  "a_bitrate": "96k",  "bw": 1060000},
+    {"name": "480p",            "max_w": 854,  "max_h": 480,  "min_long": 640,  "min_short": 420, "v_bitrate": "450k",  "a_bitrate": "64k",  "bw": 520000},
+    {"name": "Data_Saver_240p", "max_w": 426,  "max_h": 240,  "min_long": 0,    "min_short": 0,   "v_bitrate": "160k",  "a_bitrate": "48k",  "bw": 215000},
 ]
 
 
@@ -342,8 +342,12 @@ def main():
 
         src_w, src_h, has_audio, duration = probe_video(local_mp4)
         long_side = max(src_w, src_h)
+        short_side = min(src_w, src_h)
 
-        selected = [p for p in PROFILES if long_side >= p["min_long"]]
+        selected = [
+            p for p in PROFILES
+            if long_side >= p["min_long"] or short_side >= p["min_short"]
+        ]
         if not selected:
             selected = [PROFILES[-1]]
 
