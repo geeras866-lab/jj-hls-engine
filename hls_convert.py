@@ -407,7 +407,26 @@ def probe_video(path):
     return width, height, has_audio, duration, v_codec, pix_fmt, a_codec
 
 
-def calc_target_dimensions(src_w, src_h, max_w, max_h):
+def calc_target_dimensions(src_w, src_h, max_w, max_h, profile_name=""):
+    target_heights = {
+        "1080p": 1080,
+        "720p": 720,
+        "480p": 480,
+        "Data_Saver_360p": 360,
+    }
+    if profile_name in target_heights:
+        is_portrait = src_h > src_w
+        eff_max_w = max_h if is_portrait else max_w
+        if is_portrait:
+            out_w = target_heights[profile_name]
+            out_h = int(round((src_h * (out_w / float(max(1, src_w)))) / 2.0) * 2)
+            out_h = max(2, out_h)
+        else:
+            out_h = target_heights[profile_name]
+            out_w = int(round((src_w * (out_h / float(max(1, src_h)))) / 2.0) * 2)
+            out_w = max(2, min(out_w, eff_max_w))
+        return out_w, out_h
+
     if src_h > src_w:
         max_w, max_h = max_h, max_w
     if src_w <= max_w and src_h <= max_h:
@@ -611,7 +630,7 @@ def main():
 
         for idx, p in enumerate(selected, start=1):
             pname = p["name"]
-            out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"])
+            out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"], pname)
             done_txt = f"\n✅ {', '.join(done_q)}" if done_q else ""
             base_overall = int(((idx - 1) / total_q) * 100)
 
@@ -708,7 +727,7 @@ def main():
                 raise RuntimeError(f"FFmpeg produced no playlist for {pname}")
 
             master_lines.append(
-                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={out_w}x{out_h}'
+                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={out_w}x{out_h},NAME="{pname}"'
             )
             master_lines.append(f"{pname}/index.m3u8")
             done_q.append(pname)
