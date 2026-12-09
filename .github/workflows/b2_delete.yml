@@ -1,4 +1,4 @@
-name: Fast B2 Rclone Delete
+name: Fast B2 Permanent Delete
 
 on:
   workflow_dispatch:
@@ -30,13 +30,10 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Install Rclone
-        run: sudo apt-get update && sudo apt-get install -y rclone
-
       - name: Install Python dependencies
-        run: pip install requests cryptography
+        run: pip install --no-cache-dir requests cryptography
 
-      - name: Run Fast B2 Rclone Permanent Delete
+      - name: Run Ultra-Fast B2 Permanent Delete
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
