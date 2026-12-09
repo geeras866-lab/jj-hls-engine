@@ -1,0 +1,51 @@
+name: Fast B2 Rclone Delete
+
+on:
+  workflow_dispatch:
+    inputs:
+      b2_id:
+        required: true
+        type: string
+      delete_prefix:
+        required: true
+        type: string
+      is_folder:
+        required: true
+        type: string
+      display_name:
+        required: true
+        type: string
+      tg_chat_id:
+        required: true
+        type: string
+      tg_msg_id:
+        required: false
+        default: ""
+        type: string
+
+jobs:
+  delete:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout code
+        uses: actions/checkout@v4
+
+      - name: Install Rclone
+        run: sudo apt-get update && sudo apt-get install -y rclone
+
+      - name: Install Python dependencies
+        run: pip install requests cryptography
+
+      - name: Run Fast B2 Rclone Permanent Delete
+        env:
+          SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
+          SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
+          BOT_MASTER_KEY: ${{ secrets.BOT_MASTER_KEY }}
+          TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          B2_ID: ${{ github.event.inputs.b2_id }}
+          DELETE_PREFIX: ${{ github.event.inputs.delete_prefix }}
+          IS_FOLDER: ${{ github.event.inputs.is_folder }}
+          DISPLAY_NAME: ${{ github.event.inputs.display_name }}
+          TG_CHAT_ID: ${{ github.event.inputs.tg_chat_id }}
+          TG_MSG_ID: ${{ github.event.inputs.tg_msg_id }}
+        run: python b2_delete.py
