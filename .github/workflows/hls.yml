@@ -19,6 +19,10 @@ on:
         required: false
         default: ""
         type: string
+      auto_mode:
+        required: false
+        default: "0"
+        type: string
 
 jobs:
   convert:
@@ -41,9 +45,11 @@ jobs:
           STREAM_WORKER_URL: ${{ secrets.STREAM_WORKER_URL }}
           APP_SECRET: ${{ secrets.APP_SECRET }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
+          BOT_WEBHOOK_URL: ${{ secrets.BOT_WEBHOOK_URL }}
           SRC_B2_ID: ${{ github.event.inputs.src_b2_id }}
           DST_B2_ID: ${{ github.event.inputs.dst_b2_id }}
           FILE_KEY: ${{ github.event.inputs.file_key }}
           TG_CHAT_ID: ${{ github.event.inputs.tg_chat_id }}
           TG_MSG_ID: ${{ github.event.inputs.tg_msg_id }}
+          AUTO_MODE: ${{ github.event.inputs.auto_mode }}
         run: python hls_convert.py
