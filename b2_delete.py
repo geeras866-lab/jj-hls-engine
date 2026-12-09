@@ -3,10 +3,10 @@ import html
 import time
 import base64
 import hashlib
-import subprocess
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 import requests
+from requests.adapters import HTTPAdapter
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
 SUPABASE_URL = os.environ["SUPABASE_URL"].rstrip("/")
@@ -21,8 +21,13 @@ DISPLAY_NAME = os.environ.get("DISPLAY_NAME", DELETE_PREFIX).strip()
 TG_CHAT_ID = os.environ["TG_CHAT_ID"].strip()
 TG_MSG_ID = os.environ.get("TG_MSG_ID", "").strip()
 
-BUCKET_LIMIT_BYTES = 10.0 * (1024 ** 3)
-B2_RESET_GB = 8.5
+MAX_WORKERS = 64
+
+# Reusable HTTP session with connection pooling (Keep-Alive)
+SESSION = requests.Session()
+ADAPTER = HTTPAdapter(pool_connections=MAX_WORKERS, pool_maxsize=MAX_WORKERS)
+SESSION.mount("https://", ADAPTER)
+SESSION.mount("http://", ADAPTER)
 
 
 def esc(s):
@@ -78,7 +83,7 @@ def edit_or_send_tg(msg_id, text, reply_markup=None):
 
     if msg_id and str(msg_id).isdigit():
         edit_payload = {**payload, "message_id": int(msg_id)}
-        r = requests.post(
+        r = SESSION.post(
             f"https://api.telegram.org/bot{TG_BOT_TOKEN}/editMessageText",
             json=edit_payload,
             timeout=15,
@@ -86,7 +91,7 @@ def edit_or_send_tg(msg_id, text, reply_markup=None):
         if r.status_code == 200 or "message is not modified" in r.text:
             return int(msg_id)
 
-    r = requests.post(
+    r = SESSION.post(
         f"https://api.telegram.org/bot{TG_BOT_TOKEN}/sendMessage",
         json=payload,
         timeout=15,
@@ -98,7 +103,7 @@ def edit_or_send_tg(msg_id, text, reply_markup=None):
 
 def b2_authorize(key_id, app_key):
     auth_str = base64.b64encode(f"{key_id}:{app_key}".encode("utf-8")).decode("utf-8")
-    r = requests.get(
+    r = SESSION.get(
         "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
         headers={"Authorization": f"Basic {auth_str}"},
         timeout=20,
@@ -109,7 +114,7 @@ def b2_authorize(key_id, app_key):
 
 
 def get_b2_account_with_delete_key(b2_id):
-    r = requests.get(
+    r = SESSION.get(
         f"{SUPABASE_URL}/rest/v1/b2_accounts?id=eq.{quote(b2_id)}&select=*&limit=1",
         headers=sb_headers(),
         timeout=15,
@@ -127,7 +132,7 @@ def get_b2_account_with_delete_key(b2_id):
         candidates.append(("primary", p_kid, p_akey))
 
     try:
-        ex_res = requests.get(
+        ex_res = SESSION.get(
             f"{SUPABASE_URL}/rest/v1/b2_extra_keys?account_id=eq.{quote(b2_id)}&select=key_label,key_id,app_key&order=created_at.asc",
             headers=sb_headers(),
             timeout=15,
@@ -141,32 +146,26 @@ def get_b2_account_with_delete_key(b2_id):
     except Exception:
         pass
 
-    chosen_cred = None
     chosen_auth = None
     for label, kid, akey in candidates:
         try:
             auth = b2_authorize(kid, akey)
             caps = (auth.get("allowed") or {}).get("capabilities") or []
             if not chosen_auth:
-                chosen_cred = (label, kid, akey)
                 chosen_auth = auth
             if "deleteFiles" in caps:
-                chosen_cred = (label, kid, akey)
                 chosen_auth = auth
                 break
         except Exception as e:
             print(f"Key check warning ({label}):", e)
 
-    if not chosen_cred or not chosen_auth:
+    if not chosen_auth:
         raise RuntimeError("No valid B2 key found for deletion.")
 
     return {
         "id": acc["id"],
         "bucket_name": acc["bucket_name"],
         "bucket_id": acc["bucket_id"],
-        "alert_sent_90": bool(acc.get("alert_sent_90")),
-        "key_id": chosen_cred[1],
-        "app_key": chosen_cred[2],
         "auth": chosen_auth,
     }
 
@@ -175,8 +174,11 @@ def list_b2_versions(auth, bucket_id, prefix=None):
     versions = []
     start_name = None
     start_id = None
+    url = f"{auth['apiUrl']}/b2api/v2/b2_list_file_versions"
+    headers = {"Authorization": auth["authorizationToken"], "Content-Type": "application/json"}
+
     while True:
-        body = {"bucketId": bucket_id, "maxFileCount": 1000}
+        body = {"bucketId": bucket_id, "maxFileCount": 10000}
         if prefix:
             body["prefix"] = prefix
         if start_name:
@@ -184,12 +186,7 @@ def list_b2_versions(auth, bucket_id, prefix=None):
         if start_id:
             body["startFileId"] = start_id
 
-        r = requests.post(
-            f"{auth['apiUrl']}/b2api/v2/b2_list_file_versions",
-            headers={"Authorization": auth["authorizationToken"], "Content-Type": "application/json"},
-            json=body,
-            timeout=30,
-        )
+        r = SESSION.post(url, headers=headers, json=body, timeout=30)
         r.raise_for_status()
         data = r.json()
         for f in data.get("files") or []:
@@ -213,26 +210,28 @@ def matches_target(file_name, delete_prefix, is_folder):
     return file_name == delete_prefix
 
 
-def delete_single_version(auth, file_name, file_id):
+def delete_single_version(api_url, token, v):
+    url = f"{api_url}/b2api/v2/b2_delete_file_version"
+    headers = {"Authorization": token, "Content-Type": "application/json"}
+    payload = {"fileName": v["fileName"], "fileId": v["fileId"]}
+
     for attempt in range(1, 4):
-        r = requests.post(
-            f"{auth['apiUrl']}/b2api/v2/b2_delete_file_version",
-            headers={"Authorization": auth["authorizationToken"], "Content-Type": "application/json"},
-            json={"fileName": file_name, "fileId": file_id},
-            timeout=15,
-        )
-        if r.status_code == 200:
-            return True
-        if r.status_code == 400 and "file_not_present" in r.text:
-            return True
-        time.sleep(0.5 * attempt)
-    return False
+        try:
+            r = SESSION.post(url, headers=headers, json=payload, timeout=15)
+            if r.status_code == 200 or (r.status_code == 400 and "file_not_present" in r.text):
+                return True, v["size"] if v["action"] == "upload" else 0
+            if r.status_code in (429, 500, 503):
+                time.sleep(0.3 * attempt)
+                continue
+        except Exception:
+            time.sleep(0.3 * attempt)
+    return False, 0
 
 
 def get_all_supabase_stores():
     stores = [{"url": SUPABASE_URL, "key": SUPABASE_SERVICE_KEY}]
     try:
-        r = requests.get(
+        r = SESSION.get(
             f"{SUPABASE_URL}/rest/v1/sb_accounts?select=project_url,service_key_enc&is_main=eq.false",
             headers=sb_headers(),
             timeout=15,
@@ -255,23 +254,23 @@ def cleanup_supabase_records(b2_id, delete_prefix, is_folder):
         try:
             if is_folder:
                 pat = f"{clean_prefix}/*"
-                requests.delete(
+                SESSION.delete(
                     f"{st['url']}/rest/v1/b2_known_files?account_id=eq.{quote(b2_id)}&file_name=like.{quote(pat, safe='')}",
                     headers=sb_headers(st["key"]),
                     timeout=10,
                 )
-                requests.delete(
+                SESSION.delete(
                     f"{st['url']}/rest/v1/b2_permanent_files?b2_id=eq.{quote(b2_id)}&file_name=like.{quote(pat, safe='')}",
                     headers=sb_headers(st["key"]),
                     timeout=10,
                 )
             else:
-                requests.delete(
+                SESSION.delete(
                     f"{st['url']}/rest/v1/b2_known_files?account_id=eq.{quote(b2_id)}&file_name=eq.{quote(delete_prefix, safe='')}",
                     headers=sb_headers(st["key"]),
                     timeout=10,
                 )
-                requests.delete(
+                SESSION.delete(
                     f"{st['url']}/rest/v1/b2_permanent_files?b2_id=eq.{quote(b2_id)}&file_name=eq.{quote(delete_prefix, safe='')}",
                     headers=sb_headers(st["key"]),
                     timeout=10,
@@ -289,81 +288,43 @@ def main():
     trimmed_prefix = DELETE_PREFIX.rstrip("/")
 
     initial_versions = list_b2_versions(auth, bucket_id, trimmed_prefix)
-    matching_initial = [
+    targets = [
         v for v in initial_versions
-        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER)
+        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER) and v["fileId"]
     ]
-    initial_count = len(matching_initial)
-    initial_bytes = sum(v["size"] for v in matching_initial if v["action"] == "upload")
+    total_count = len(targets)
+    total_bytes = sum(v["size"] for v in targets if v["action"] == "upload")
 
     edit_or_send_tg(
         TG_MSG_ID,
-        f"⚡ <b>Fast Rclone Delete Running...</b>\n"
+        f"⚡ <b>Ultra-Fast Parallel Delete Running...</b>\n"
         f"🎬 <b>{esc(DISPLAY_NAME)}</b>\n"
         f"☁️ Bucket: <b>{esc(B2_ID)}</b> (<code>{esc(bucket_name)}</code>)\n"
-        f"📦 Target: <b>{initial_count:,}</b> versions ({fmt_size(initial_bytes)})\n"
-        f"<i>Wiping all segments, playlists & hidden markers...</i>",
+        f"📦 Wiping <b>{total_count:,}</b> versions ({fmt_size(total_bytes)}) with {MAX_WORKERS} threads...",
     )
 
-    env = os.environ.copy()
-    env["RCLONE_CONFIG_B2DST_TYPE"] = "b2"
-    env["RCLONE_CONFIG_B2DST_ACCOUNT"] = acc["key_id"]
-    env["RCLONE_CONFIG_B2DST_KEY"] = acc["app_key"]
-
-    if IS_FOLDER:
-        remote_target = f"b2dst:{bucket_name}/{trimmed_prefix}"
-        cmd = [
-            "rclone", "purge", remote_target,
-            "--b2-hard-delete",
-            "--transfers", "32",
-            "--checkers", "32",
-            "--retries", "6",
-            "--low-level-retries", "12",
-            "--fast-list",
-        ]
-    else:
-        remote_target = f"b2dst:{bucket_name}/{DELETE_PREFIX}"
-        cmd = [
-            "rclone", "deletefile", remote_target,
-            "--b2-hard-delete",
-            "--retries", "6",
-            "--low-level-retries", "12",
-        ]
-
-    res = subprocess.run(cmd, capture_output=True, text=True, env=env)
-    if res.returncode != 0:
-        err_low = (res.stderr or "").lower()
-        if "not found" not in err_low and "doesn't exist" not in err_low:
-            print("Rclone stderr warning:", res.stderr[-400:])
-
-    # Sweep any leftover hidden versions/delete markers under the target prefix only
-    leftover_all = list_b2_versions(auth, bucket_id, trimmed_prefix)
-    leftovers = [
-        v for v in leftover_all
-        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER) and v["fileId"]
-    ]
-    if leftovers:
-        with ThreadPoolExecutor(max_workers=24) as pool:
-            futs = [pool.submit(delete_single_version, auth, v["fileName"], v["fileId"]) for v in leftovers]
+    deleted_count = 0
+    freed_bytes = 0
+    if targets:
+        api_url = auth["apiUrl"]
+        token = auth["authorizationToken"]
+        with ThreadPoolExecutor(max_workers=MAX_WORKERS) as pool:
+            futs = [pool.submit(delete_single_version, api_url, token, v) for v in targets]
             for fut in as_completed(futs):
-                fut.result()
+                ok, sz = fut.result()
+                if ok:
+                    deleted_count += 1
+                    freed_bytes += sz
 
     cleanup_supabase_records(B2_ID, DELETE_PREFIX, IS_FOLDER)
 
-    # Calculate updated storage fast from prefix-scoped remaining bytes
-    remaining_target_bytes = sum(
-        v["size"] for v in list_b2_versions(auth, bucket_id, trimmed_prefix)
-        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER) and v["action"] == "upload"
-    )
-    actual_freed = max(0, initial_bytes - remaining_target_bytes)
-
     elapsed = time.time() - t0
     done_text = (
-        f"✅ <b>Permanently Deleted via Rclone!</b> ({elapsed:.1f}s)\n\n"
+        f"✅ <b>Permanently Deleted!</b> ({elapsed:.1f}s)\n\n"
         f"🎬 <b>Deleted:</b> {esc(DISPLAY_NAME)}\n"
         f"☁️ <b>Bucket:</b> <b>{esc(B2_ID)}</b> (<code>{esc(bucket_name)}</code>)\n"
-        f"🧹 <b>Wiped:</b> {initial_count:,} file versions (0 hidden cache)\n"
-        f"📉 <b>Freed Space:</b> {fmt_size(actual_freed)}\n"
+        f"🧹 <b>Wiped:</b> {deleted_count:,} / {total_count:,} file versions (0 hidden cache)\n"
+        f"📉 <b>Freed Space:</b> {fmt_size(freed_bytes)}\n"
         f"🗄️ <b>Database Sync:</b> Cleaned tracking records\n\n"
         f"<i>Tap \"🔙 Back to Bucket\" to refresh live bucket GB & free space.</i>"
     )
@@ -383,7 +344,7 @@ if __name__ == "__main__":
     except Exception as e:
         edit_or_send_tg(
             TG_MSG_ID,
-            f"❌ <b>Rclone Delete Failed</b>\n"
+            f"❌ <b>Delete Failed</b>\n"
             f"🎬 <b>Target:</b> {esc(DISPLAY_NAME)}\n"
             f"Error: <code>{esc(str(e))}</code>",
             {"inline_keyboard": [[{"text": "🔙 Back to Bucket", "callback_data": f"fm_b:{B2_ID}:0:1"}]]},
