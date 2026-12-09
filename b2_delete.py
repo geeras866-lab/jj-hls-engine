@@ -214,18 +214,18 @@ def matches_target(file_name, delete_prefix, is_folder):
 
 
 def delete_single_version(auth, file_name, file_id):
-    for attempt in range(1, 5):
+    for attempt in range(1, 4):
         r = requests.post(
             f"{auth['apiUrl']}/b2api/v2/b2_delete_file_version",
             headers={"Authorization": auth["authorizationToken"], "Content-Type": "application/json"},
             json={"fileName": file_name, "fileId": file_id},
-            timeout=20,
+            timeout=15,
         )
         if r.status_code == 200:
             return True
         if r.status_code == 400 and "file_not_present" in r.text:
             return True
-        time.sleep(attempt)
+        time.sleep(0.5 * attempt)
     return False
 
 
@@ -258,23 +258,23 @@ def cleanup_supabase_records(b2_id, delete_prefix, is_folder):
                 requests.delete(
                     f"{st['url']}/rest/v1/b2_known_files?account_id=eq.{quote(b2_id)}&file_name=like.{quote(pat, safe='')}",
                     headers=sb_headers(st["key"]),
-                    timeout=15,
+                    timeout=10,
                 )
                 requests.delete(
                     f"{st['url']}/rest/v1/b2_permanent_files?b2_id=eq.{quote(b2_id)}&file_name=like.{quote(pat, safe='')}",
                     headers=sb_headers(st["key"]),
-                    timeout=15,
+                    timeout=10,
                 )
             else:
                 requests.delete(
                     f"{st['url']}/rest/v1/b2_known_files?account_id=eq.{quote(b2_id)}&file_name=eq.{quote(delete_prefix, safe='')}",
                     headers=sb_headers(st["key"]),
-                    timeout=15,
+                    timeout=10,
                 )
                 requests.delete(
                     f"{st['url']}/rest/v1/b2_permanent_files?b2_id=eq.{quote(b2_id)}&file_name=eq.{quote(delete_prefix, safe='')}",
                     headers=sb_headers(st["key"]),
-                    timeout=15,
+                    timeout=10,
                 )
         except Exception as e:
             print("Supabase cleanup warning:", e)
@@ -298,7 +298,7 @@ def main():
 
     edit_or_send_tg(
         TG_MSG_ID,
-        f"⚡ <b>Rclone Permanent Delete Running...</b>\n"
+        f"⚡ <b>Fast Rclone Delete Running...</b>\n"
         f"🎬 <b>{esc(DISPLAY_NAME)}</b>\n"
         f"☁️ Bucket: <b>{esc(B2_ID)}</b> (<code>{esc(bucket_name)}</code>)\n"
         f"📦 Target: <b>{initial_count:,}</b> versions ({fmt_size(initial_bytes)})\n"
@@ -315,10 +315,10 @@ def main():
         cmd = [
             "rclone", "purge", remote_target,
             "--b2-hard-delete",
-            "--transfers", "16",
-            "--checkers", "16",
-            "--retries", "10",
-            "--low-level-retries", "20",
+            "--transfers", "32",
+            "--checkers", "32",
+            "--retries", "6",
+            "--low-level-retries", "12",
             "--fast-list",
         ]
     else:
@@ -326,8 +326,8 @@ def main():
         cmd = [
             "rclone", "deletefile", remote_target,
             "--b2-hard-delete",
-            "--retries", "10",
-            "--low-level-retries", "20",
+            "--retries", "6",
+            "--low-level-retries", "12",
         ]
 
     res = subprocess.run(cmd, capture_output=True, text=True, env=env)
@@ -336,32 +336,26 @@ def main():
         if "not found" not in err_low and "doesn't exist" not in err_low:
             print("Rclone stderr warning:", res.stderr[-400:])
 
+    # Sweep any leftover hidden versions/delete markers under the target prefix only
     leftover_all = list_b2_versions(auth, bucket_id, trimmed_prefix)
     leftovers = [
         v for v in leftover_all
         if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER) and v["fileId"]
     ]
     if leftovers:
-        with ThreadPoolExecutor(max_workers=12) as pool:
+        with ThreadPoolExecutor(max_workers=24) as pool:
             futs = [pool.submit(delete_single_version, auth, v["fileName"], v["fileId"]) for v in leftovers]
             for fut in as_completed(futs):
                 fut.result()
 
     cleanup_supabase_records(B2_ID, DELETE_PREFIX, IS_FOLDER)
 
-    all_bucket_versions = list_b2_versions(auth, bucket_id, None)
-    new_used_bytes = sum(v["size"] for v in all_bucket_versions if v["action"] == "upload")
-    new_free_bytes = max(0, int(BUCKET_LIMIT_BYTES) - new_used_bytes)
-    new_used_gb = new_used_bytes / (1024 ** 3)
-    new_pct = min(100.0, (new_used_bytes / BUCKET_LIMIT_BYTES) * 100.0)
-
-    if new_used_gb < B2_RESET_GB and acc["alert_sent_90"]:
-        requests.patch(
-            f"{SUPABASE_URL}/rest/v1/b2_accounts?id=eq.{quote(B2_ID)}",
-            headers=sb_headers(),
-            json={"alert_sent_90": False},
-            timeout=15,
-        )
+    # Calculate updated storage fast from prefix-scoped remaining bytes
+    remaining_target_bytes = sum(
+        v["size"] for v in list_b2_versions(auth, bucket_id, trimmed_prefix)
+        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER) and v["action"] == "upload"
+    )
+    actual_freed = max(0, initial_bytes - remaining_target_bytes)
 
     elapsed = time.time() - t0
     done_text = (
@@ -369,9 +363,9 @@ def main():
         f"🎬 <b>Deleted:</b> {esc(DISPLAY_NAME)}\n"
         f"☁️ <b>Bucket:</b> <b>{esc(B2_ID)}</b> (<code>{esc(bucket_name)}</code>)\n"
         f"🧹 <b>Wiped:</b> {initial_count:,} file versions (0 hidden cache)\n"
-        f"📉 <b>Freed Space:</b> {fmt_size(initial_bytes)}\n"
+        f"📉 <b>Freed Space:</b> {fmt_size(actual_freed)}\n"
         f"🗄️ <b>Database Sync:</b> Cleaned tracking records\n\n"
-        f"💾 <b>Updated Storage:</b> {fmt_gb(new_used_bytes)} GB / 10.00 GB ({new_pct:.1f}% • {fmt_gb(new_free_bytes)} GB free)"
+        f"<i>Tap \"🔙 Back to Bucket\" to refresh live bucket GB & free space.</i>"
     )
 
     reply_markup = {
