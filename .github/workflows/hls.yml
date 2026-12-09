@@ -31,21 +31,21 @@ jobs:
       - name: Checkout code
         uses: actions/checkout@v4
 
-      - name: Setup Python with cache
+      - name: Setup Python
         uses: actions/setup-python@v5
         with:
           python-version: "3.11"
-          cache: "pip"
 
-      - name: Cache FFmpeg & Rclone binaries
+      - name: Cache Pip, FFmpeg & Rclone
         id: tools-cache
         uses: actions/cache@v4
         with:
           path: |
+            ~/.cache/pip
             /usr/local/bin/ffmpeg
             /usr/local/bin/ffprobe
             /usr/local/bin/rclone
-          key: hls-tools-linux-amd64-v1
+          key: hls-env-linux-amd64-v2
 
       - name: Install FFmpeg & Rclone (Fast)
         if: steps.tools-cache.outputs.cache-hit != 'true'
