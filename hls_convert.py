@@ -16,19 +16,37 @@ SUPABASE_SERVICE_KEY = os.environ["SUPABASE_SERVICE_KEY"]
 BOT_MASTER_KEY = os.environ["BOT_MASTER_KEY"]
 APP_SECRET = os.environ.get("APP_SECRET", "").strip()
 TG_BOT_TOKEN = os.environ["TG_BOT_TOKEN"]
+BOT_WEBHOOK_URL = os.environ.get("BOT_WEBHOOK_URL", "").strip().rstrip("/")
 
 SRC_B2_ID = os.environ["SRC_B2_ID"].strip().lower()
 DST_B2_ID = os.environ["DST_B2_ID"].strip().lower()
 FILE_KEY = os.environ["FILE_KEY"].strip().lstrip("/")
 TG_CHAT_ID = os.environ["TG_CHAT_ID"].strip()
 TG_MSG_ID = os.environ.get("TG_MSG_ID", "").strip()
+AUTO_MODE = os.environ.get("AUTO_MODE", "0").strip() == "1"
 
 PROFILES = [
-    {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1600, "min_short": 960, "v_bitrate": "1600k", "a_bitrate": "128k", "bw": 1750000},
-    {"name": "720p",            "max_w": 1280, "max_h": 720,  "min_long": 1100, "min_short": 650, "v_bitrate": "950k",  "a_bitrate": "96k",  "bw": 1060000},
-    {"name": "480p",            "max_w": 854,  "max_h": 480,  "min_long": 640,  "min_short": 420, "v_bitrate": "450k",  "a_bitrate": "64k",  "bw": 520000},
-    {"name": "Data_Saver_360p", "max_w": 640,  "max_h": 360,  "min_long": 0,    "min_short": 0,   "v_bitrate": "300k",  "a_bitrate": "64k",  "bw": 375000},
+    {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1600, "min_short": 960, "v_bitrate": "1600k", "bw": 1750000},
+    {"name": "720p",            "max_w": 1280, "max_h": 720,  "min_long": 1100, "min_short": 650, "v_bitrate": "950k",  "bw": 1060000},
+    {"name": "480p",            "max_w": 854,  "max_h": 480,  "min_long": 640,  "min_short": 420, "v_bitrate": "450k",  "bw": 520000},
+    {"name": "Data_Saver_360p", "max_w": 640,  "max_h": 360,  "min_long": 0,    "min_short": 0,   "v_bitrate": "300k",  "bw": 375000},
 ]
+
+SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
+_spin_idx = 0
+
+
+def next_spinner():
+    global _spin_idx
+    ch = SPINNER_FRAMES[_spin_idx % len(SPINNER_FRAMES)]
+    _spin_idx += 1
+    return ch
+
+
+def make_bar(pct, length=10):
+    pct = max(0, min(100, int(pct)))
+    filled = int(round((pct / 100.0) * length))
+    return "▰" * filled + "▱" * (length - filled)
 
 
 def fmt_mb(b):
@@ -92,11 +110,95 @@ def decrypt_vault_text(packed):
         return s
 
 
-def sb_headers():
+def sb_headers(service_key=None):
+    k = service_key or SUPABASE_SERVICE_KEY
     return {
-        "apikey": SUPABASE_SERVICE_KEY,
-        "Authorization": f"Bearer {SUPABASE_SERVICE_KEY}",
+        "apikey": k,
+        "Authorization": f"Bearer {k}",
+        "Content-Type": "application/json",
     }
+
+
+def get_all_supabase_stores():
+    stores = [{"url": SUPABASE_URL, "key": SUPABASE_SERVICE_KEY}]
+    try:
+        r = requests.get(
+            f"{SUPABASE_URL}/rest/v1/sb_accounts?select=project_url,service_key_enc&is_main=eq.false",
+            headers=sb_headers(),
+            timeout=15,
+        )
+        if r.ok:
+            for row in r.json() or []:
+                u = (row.get("project_url") or "").strip().rstrip("/")
+                k = decrypt_vault_text(row.get("service_key_enc"))
+                if u and k:
+                    stores.append({"url": u, "key": k})
+    except Exception as e:
+        print("Child SB lookup warning:", e)
+    return stores
+
+
+def update_media_records_with_hls(old_b2_id, old_file_key, new_stream_id, dst_bucket_name, hls_size):
+    old_full = f"{old_b2_id}/{old_file_key}"
+    candidates = [old_full, old_file_key]
+    updated_hits = []
+    stores = get_all_supabase_stores()
+
+    for st in stores:
+        for table in ("movies", "episodes"):
+            for col in ("stream_url_1", "stream_url_2"):
+                for cand in candidates:
+                    try:
+                        q_url = f"{st['url']}/rest/v1/{table}?select=id,{col}&{col}=eq.{quote(cand)}"
+                        res = requests.get(q_url, headers=sb_headers(st["key"]), timeout=15)
+                        if res.ok:
+                            rows = res.json() or []
+                            if rows:
+                                patch_url = f"{st['url']}/rest/v1/{table}?{col}=eq.{quote(cand)}"
+                                p_res = requests.patch(
+                                    patch_url,
+                                    headers=sb_headers(st["key"]),
+                                    json={col: new_stream_id},
+                                    timeout=15,
+                                )
+                                if p_res.ok:
+                                    updated_hits.append(f"{table}.{col} ({len(rows)})")
+                    except Exception as e:
+                        print(f"DB update warning ({table}.{col}):", e)
+
+        try:
+            hls_rel = new_stream_id.split("/", 1)[1] if "/" in new_stream_id else new_stream_id
+            dst_id = new_stream_id.split("/", 1)[0]
+            requests.post(
+                f"{st['url']}/rest/v1/b2_permanent_files?on_conflict=b2_id,file_name",
+                headers={**sb_headers(st["key"]), "Prefer": "resolution=merge-duplicates"},
+                json=[{
+                    "b2_id": dst_id,
+                    "bucket_name": dst_bucket_name,
+                    "file_name": hls_rel,
+                    "stream_id": new_stream_id,
+                    "file_size": hls_size,
+                }],
+                timeout=15,
+            )
+        except Exception as e:
+            print("Permanent file record warning:", e)
+
+    return ", ".join(dict.fromkeys(updated_hits)) if updated_hits else "No matching row (ready to paste)"
+
+
+def notify_bot_hls_done(payload):
+    if not BOT_WEBHOOK_URL or not BOT_MASTER_KEY:
+        return
+    try:
+        requests.post(
+            f"{BOT_WEBHOOK_URL}/hls-complete",
+            headers={"X-Bot-Secret": BOT_MASTER_KEY, "Content-Type": "application/json"},
+            json=payload,
+            timeout=15,
+        )
+    except Exception as e:
+        print("Bot callback warning:", e)
 
 
 def get_active_worker_url():
@@ -110,8 +212,7 @@ def get_active_worker_url():
             timeout=15,
         )
         r.raise_for_status()
-        rows = r.json() or []
-        for row in rows:
+        for row in r.json() or []:
             u = (row.get("stream_url") or "").strip().rstrip("/")
             if u:
                 return u
@@ -129,8 +230,7 @@ def get_b2_s3_endpoint(key_id, app_key):
     )
     if r.status_code != 200:
         raise RuntimeError(f"B2 Auth failed ({r.status_code}): {r.text}")
-    data = r.json()
-    s3_url = (data.get("s3ApiUrl") or "").strip()
+    s3_url = (r.json().get("s3ApiUrl") or "").strip()
     if not s3_url:
         raise RuntimeError("B2 authorize response missing s3ApiUrl")
     return s3_url
@@ -183,20 +283,23 @@ def get_bucket_bytes(s3, bucket):
 
 def probe_video(path):
     cmd = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
-    out = subprocess.check_output(cmd).decode("utf-8")
-    data = json.loads(out)
+    data = json.loads(subprocess.check_output(cmd).decode("utf-8"))
     streams = data.get("streams", [])
     fmt = data.get("format", {})
     duration = float(fmt.get("duration") or 0.0)
     width = 0
     height = 0
     has_audio = False
+    v_codec = ""
+    pix_fmt = ""
     for s in streams:
         if s.get("codec_type") == "video":
             w = int(s.get("width") or 0)
             h = int(s.get("height") or 0)
             if w * h > width * height:
                 width, height = w, h
+                v_codec = (s.get("codec_name") or "").lower()
+                pix_fmt = (s.get("pix_fmt") or "").lower()
             if duration <= 0 and s.get("duration"):
                 try:
                     duration = float(s["duration"])
@@ -206,18 +309,14 @@ def probe_video(path):
             has_audio = True
     if width == 0 or height == 0:
         raise RuntimeError("Invalid video stream (width/height=0)")
-    return width, height, has_audio, duration
+    return width, height, has_audio, duration, v_codec, pix_fmt
 
 
 def calc_target_dimensions(src_w, src_h, max_w, max_h):
     if src_h > src_w:
         max_w, max_h = max_h, max_w
-
     if src_w <= max_w and src_h <= max_h:
-        out_w = (src_w // 2) * 2
-        out_h = (src_h // 2) * 2
-        return max(2, out_w), max(2, out_h)
-
+        return max(2, (src_w // 2) * 2), max(2, (src_h // 2) * 2)
     ratio = min(max_w / float(src_w), max_h / float(src_h))
     out_w = int(round((src_w * ratio) / 2.0) * 2)
     out_h = int(round((src_h * ratio) / 2.0) * 2)
@@ -251,16 +350,17 @@ def main():
     dst_s3 = make_s3(dst_acc)
     active_worker_url = get_active_worker_url()
 
+    mode_badge = "🤖 AUTO" if AUTO_MODE else "🎛️ MANUAL"
     header = (
-        f"🎬 <b>HLS Converter</b>\n"
-        f"📄 File: <code>{FILE_KEY}</code>\n"
-        f"📦 Source: <b>{src_acc['id']}</b> → Target: <b>{dst_acc['id']}</b>\n\n"
+        f"🎬 <b>HLS Converter ({mode_badge})</b>\n"
+        f"📄 <code>{FILE_KEY}</code>\n"
+        f"📦 <b>{src_acc['id']}</b> → <b>{dst_acc['id']}</b>\n\n"
     )
     status_msg_id = int(TG_MSG_ID) if TG_MSG_ID.isdigit() else None
-    status_msg_id = edit_tg(status_msg_id, header + "🔍 Verifying B2 S3 storage... <b>0%</b>")
-
-    dst_used_before = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
-    print(f"S3 verified: {dst_acc['id']} ({dst_acc['endpoint']}) used={dst_used_before/(1024**3):.2f} GB")
+    status_msg_id = edit_tg(
+        status_msg_id,
+        header + f"{next_spinner()} <b>Verifying B2 Storage...</b>\n<code>{make_bar(0)}</code> <b>0%</b>",
+    )
 
     os.makedirs("work", exist_ok=True)
     local_mp4 = "work/input.mp4"
@@ -268,7 +368,10 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
 
     try:
-        edit_tg(status_msg_id, header + "⬇️ <b>Step 1/3:</b> Downloading source video... <b>0%</b>")
+        edit_tg(
+            status_msg_id,
+            header + f"{next_spinner()} <b>Step 1/3: Downloading...</b>\n<code>{make_bar(0)}</code> <b>0%</b>",
+        )
 
         downloaded = False
         if active_worker_url and APP_SECRET:
@@ -298,12 +401,14 @@ def main():
                                                     dl_pct = min(99, int((done_dl / total_dl) * 100))
                                                     edit_tg(
                                                         status_msg_id,
-                                                        header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{dl_pct}%</b> ({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
+                                                        header
+                                                        + f"{next_spinner()} <b>Step 1/3: Downloading...</b>\n"
+                                                        + f"<code>{make_bar(dl_pct)}</code> <b>{dl_pct}%</b> ({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
                                                     )
                                                 else:
                                                     edit_tg(
                                                         status_msg_id,
-                                                        header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{fmt_mb(done_dl)}</b>",
+                                                        header + f"{next_spinner()} <b>Step 1/3: Downloading...</b> ({fmt_mb(done_dl)})",
                                                     )
                                                 last_dl_edit = now
                                 downloaded = True
@@ -328,28 +433,32 @@ def main():
                         dl_pct = min(99, int((dl_state["done"] / total_dl) * 100))
                         edit_tg(
                             status_msg_id,
-                            header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{dl_pct}%</b> ({fmt_mb(dl_state['done'])} / {fmt_mb(total_dl)})",
+                            header
+                            + f"{next_spinner()} <b>Step 1/3: Downloading...</b>\n"
+                            + f"<code>{make_bar(dl_pct)}</code> <b>{dl_pct}%</b> ({fmt_mb(dl_state['done'])} / {fmt_mb(total_dl)})",
                         )
                     else:
                         edit_tg(
                             status_msg_id,
-                            header + f"⬇️ <b>Step 1/3:</b> Downloading... <b>{fmt_mb(dl_state['done'])}</b>",
+                            header + f"{next_spinner()} <b>Step 1/3: Downloading...</b> ({fmt_mb(dl_state['done'])})",
                         )
                     dl_state["last"] = now
 
             src_s3.download_file(src_acc["bucket_name"], FILE_KEY, local_mp4, Callback=s3_dl_cb)
 
         orig_size = os.path.getsize(local_mp4)
-        edit_tg(status_msg_id, header + f"⬇️ <b>Step 1/3:</b> Downloaded <b>100%</b> ({fmt_mb(orig_size)})")
+        edit_tg(
+            status_msg_id,
+            header
+            + f"✅ <b>Step 1/3: Downloaded</b> ({fmt_mb(orig_size)})\n"
+            + f"<code>{make_bar(100)}</code> <b>100%</b>",
+        )
 
-        src_w, src_h, has_audio, duration = probe_video(local_mp4)
+        src_w, src_h, has_audio, duration, v_codec, pix_fmt = probe_video(local_mp4)
         long_side = max(src_w, src_h)
         short_side = min(src_w, src_h)
 
-        selected = [
-            p for p in PROFILES
-            if long_side >= p["min_long"] or short_side >= p["min_short"]
-        ]
+        selected = [p for p in PROFILES if long_side >= p["min_long"] or short_side >= p["min_short"]]
         if not selected:
             selected = [PROFILES[-1]]
 
@@ -360,33 +469,45 @@ def main():
         for idx, p in enumerate(selected, start=1):
             pname = p["name"]
             out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"])
-            done_txt = f"\n✅ Done: {', '.join(done_q)}" if done_q else ""
+            done_txt = f"\n✅ {', '.join(done_q)}" if done_q else ""
             base_overall = int(((idx - 1) / total_q) * 100)
+
+            can_copy_1080 = (
+                pname == "1080p"
+                and v_codec == "h264"
+                and pix_fmt == "yuv420p"
+                and src_w <= 1920
+                and src_h <= 1080
+            )
+            action_label = "Fast Copying" if can_copy_1080 else "Encoding"
 
             edit_tg(
                 status_msg_id,
                 header
-                + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({out_w}x{out_h}) ({idx}/{total_q}) — <b>0%</b>\n"
-                + f"📊 <b>Overall Encode:</b> {base_overall}%{done_txt}",
+                + f"{next_spinner()} <b>{action_label} {pname}</b> ({idx}/{total_q})\n"
+                + f"<code>{make_bar(0)}</code> <b>0%</b>\n\n"
+                + f"📊 <b>Overall</b>\n"
+                + f"<code>{make_bar(base_overall)}</code> <b>{base_overall}%</b>{done_txt}",
             )
 
             p_dir = os.path.join(out_dir, pname)
             os.makedirs(p_dir, exist_ok=True)
 
-            vf_filter = (
-                f"scale={out_w}:{out_h}:flags=lanczos,"
-                f"format=yuv420p,colorspace=all=bt709:iall=bt709:fast=1"
-            )
-            cmd = [
-                "ffmpeg", "-y", "-i", local_mp4,
-                "-sn",
-                "-vf", vf_filter,
-                "-c:v", "libx264", "-preset", "superfast", "-profile:v", "main",
-                "-b:v", p["v_bitrate"], "-maxrate", p["v_bitrate"], "-bufsize", p["v_bitrate"],
-                "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-            ]
+            if can_copy_1080:
+                cmd = ["ffmpeg", "-y", "-i", local_mp4, "-sn", "-c:v", "copy"]
+            else:
+                vf_filter = f"scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p"
+                cmd = [
+                    "ffmpeg", "-y", "-threads", "0", "-i", local_mp4,
+                    "-sn",
+                    "-vf", vf_filter,
+                    "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "main",
+                    "-b:v", p["v_bitrate"], "-maxrate", p["v_bitrate"], "-bufsize", p["v_bitrate"],
+                    "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
+                ]
+
             if has_audio:
-                cmd += ["-c:a", "aac", "-ac", "2", "-b:a", p["a_bitrate"]]
+                cmd += ["-c:a", "copy"]
             else:
                 cmd += ["-an"]
 
@@ -421,8 +542,10 @@ def main():
                         edit_tg(
                             status_msg_id,
                             header
-                            + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({out_w}x{out_h}) ({idx}/{total_q}) — <b>{cur_pct}%</b>\n"
-                            + f"📊 <b>Overall Encode:</b> {overall_pct}%{done_txt}",
+                            + f"{next_spinner()} <b>{action_label} {pname}</b> ({idx}/{total_q})\n"
+                            + f"<code>{make_bar(cur_pct)}</code> <b>{cur_pct}%</b>\n\n"
+                            + f"📊 <b>Overall</b>\n"
+                            + f"<code>{make_bar(overall_pct)}</code> <b>{overall_pct}%</b>{done_txt}",
                         )
                         last_enc_edit = now
 
@@ -440,9 +563,11 @@ def main():
             edit_tg(
                 status_msg_id,
                 header
-                + f"🎞️ <b>Step 2/3:</b> Encoding <b>{pname}</b> ({idx}/{total_q}) — <b>100%</b>\n"
-                + f"📊 <b>Overall Encode:</b> {done_overall}%\n"
-                + f"✅ Done: {', '.join(done_q)}",
+                + f"✅ <b>Done {pname}</b> ({idx}/{total_q})\n"
+                + f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
+                + f"📊 <b>Overall</b>\n"
+                + f"<code>{make_bar(done_overall)}</code> <b>{done_overall}%</b>\n"
+                + f"✅ {', '.join(done_q)}",
             )
 
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
@@ -477,7 +602,9 @@ def main():
 
         edit_tg(
             status_msg_id,
-            header + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>0%</b> (0/{total_files} files • 0.0 MB / {fmt_mb(total_up_bytes)})",
+            header
+            + f"{next_spinner()} <b>Step 3/3: Uploading HLS...</b> (0/{total_files})\n"
+            + f"<code>{make_bar(0)}</code> <b>0%</b> (0.0 MB / {fmt_mb(total_up_bytes)})",
         )
 
         for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
@@ -495,7 +622,8 @@ def main():
                 edit_tg(
                     status_msg_id,
                     header
-                    + f"☁️ <b>Step 3/3:</b> Uploading HLS... <b>{pct}%</b> ({i}/{total_files} files • {fmt_mb(done_up_bytes)} / {fmt_mb(total_up_bytes)})",
+                    + f"{next_spinner()} <b>Step 3/3: Uploading HLS...</b> ({i}/{total_files})\n"
+                    + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> ({fmt_mb(done_up_bytes)} / {fmt_mb(total_up_bytes)})",
                 )
                 last_edit = now
 
@@ -507,24 +635,50 @@ def main():
             old_status = f"Kept ({e})"
 
         stream_id = f"{dst_acc['id']}/{hls_prefix}/master.m3u8"
+        db_status = update_media_records_with_hls(
+            src_acc["id"], FILE_KEY, stream_id, dst_acc["bucket_name"], hls_size
+        )
+
         q_list = ", ".join(done_q)
         free_gb = max(0.0, 10.0 - (projected / (1024**3)))
 
         msg = (
-            f"✅ <b>HLS Ready! (100%)</b>\n\n"
-            f"🎬 <b>Source:</b> <code>{FILE_KEY}</code> ({src_w}x{src_h})\n"
-            f"🎚️ <b>Qualities:</b> {q_list}\n"
+            f"✅ <b>HLS Ready!</b>\n"
+            f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
+            f"🎬 <b>Source:</b> <code>{FILE_KEY}</code> ({fmt_mb(orig_size)} → {fmt_mb(hls_size)})\n"
+            f"🎚️ <b>Qualities:</b> {q_list} (Original Audio/Dolby)\n"
             f"📦 <b>Bucket:</b> <b>{dst_acc['id']}</b> (Free: {free_gb:.2f} GB)\n"
-            f"🗑️ <b>Old MP4:</b> {old_status}\n\n"
-            f"🆔 <b>Stream File ID:</b>\n<code>{stream_id}</code>"
+            f"🗑️ <b>Old MP4:</b> {old_status}\n"
+            f"🗄️ <b>DB Update:</b> {db_status}\n\n"
+            f"🆔 <b>HLS Stream Link / ID:</b>\n<code>{stream_id}</code>"
         )
         if free_gb < 1.5:
             msg += f"\n\n⚠️ <b>Low Space Alert:</b> <b>{dst_acc['id']}</b> lo {free_gb:.2f} GB matrame free undi!"
 
         edit_tg(status_msg_id, msg)
 
+        notify_bot_hls_done({
+            "status": "success",
+            "auto_mode": AUTO_MODE,
+            "chat_id": TG_CHAT_ID,
+            "src_b2_id": src_acc["id"],
+            "dst_b2_id": dst_acc["id"],
+            "file_key": FILE_KEY,
+            "stream_id": stream_id,
+            "hls_size": hls_size,
+        })
+
     except Exception as e:
         edit_tg(status_msg_id, header + f"❌ <b>HLS Failed</b>\nError: <code>{str(e)}</code>")
+        notify_bot_hls_done({
+            "status": "failed",
+            "auto_mode": AUTO_MODE,
+            "chat_id": TG_CHAT_ID,
+            "src_b2_id": src_acc["id"],
+            "dst_b2_id": dst_acc["id"],
+            "file_key": FILE_KEY,
+            "error": str(e),
+        })
         raise
     finally:
         shutil.rmtree("work", ignore_errors=True)
