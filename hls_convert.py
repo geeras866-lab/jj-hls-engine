@@ -536,14 +536,13 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
     def run_rclone(extra_args, label):
         cmd = [
             "rclone", "copy", out_dir, remote_dest,
-            "--transfers", "12",
-            "--checkers", "8",
+            "--transfers", "16",
+            "--checkers", "12",
             "--retries", "20",
             "--low-level-retries", "30",
             "--retries-sleep", "3s",
             "--b2-hard-delete",
             "--stats", "5s",
-            "--stats-one-line",
             "--use-json-log",
             *extra_args,
         ]
@@ -754,7 +753,7 @@ def main():
         done_items = []
         done_q = []
 
-        # 2A: Extract each audio track once (copied, never re-encoded)
+        # 2A: Extract each audio track once (copied, exact 0s PTS sync for instant audio)
         for t in audio_tracks:
             step_idx += 1
             a_idx = t["a_idx"]
@@ -767,6 +766,9 @@ def main():
                 "-map", f"0:a:{a_idx}",
                 "-vn", "-sn", "-dn",
                 "-c:a", "copy",
+                "-avoid_negative_ts", "make_zero",
+                "-muxdelay", "0",
+                "-muxpreload", "0",
                 "-hls_time", "10",
                 "-hls_playlist_type", "vod",
                 "-hls_flags", "independent_segments",
@@ -805,7 +807,7 @@ def main():
                 + f"✅ {', '.join(done_items)}",
             )
 
-        # 2B: Generate Video-Only variants (-an) so audio is never duplicated
+        # 2B: Generate Video-Only variants (-an) with matching 0s PTS sync
         has_audio = len(audio_tracks) > 0
         for idx, p in enumerate(selected, start=1):
             step_idx += 1
@@ -814,7 +816,7 @@ def main():
 
             keep_original_top = (
                 idx == 1
-                and v_codec == "h264"  # HEVC -> .ts copy = seek glitch risk; re-encode cheyyadam safe
+                and v_codec == "h264"
                 and pix_fmt == "yuv420p"
             )
             action_label = "Direct Copying" if keep_original_top else "Encoding"
@@ -843,6 +845,9 @@ def main():
                 ]
 
             cmd += [
+                "-avoid_negative_ts", "make_zero",
+                "-muxdelay", "0",
+                "-muxpreload", "0",
                 "-hls_time", "10",
                 "-hls_playlist_type", "vod",
                 "-hls_flags", "independent_segments",
