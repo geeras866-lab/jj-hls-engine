@@ -380,8 +380,7 @@ def probe_video(path):
     height = 0
     v_codec = ""
     pix_fmt = ""
-    has_audio = False
-    a_codec = ""
+    audio_tracks = []
 
     for s in streams:
         ctype = s.get("codec_type")
@@ -397,14 +396,24 @@ def probe_video(path):
                     duration = float(s["duration"])
                 except Exception:
                     pass
-        elif ctype == "audio" and not has_audio:
-            has_audio = True
-            a_codec = (s.get("codec_name") or "").lower()
+        elif ctype == "audio":
+            tags = s.get("tags") or {}
+            lang = (tags.get("language") or "und").strip().lower()
+            title = (tags.get("title") or "").strip().replace('"', "")
+            codec = (s.get("codec_name") or "").lower()
+            a_idx = len(audio_tracks)
+            label = title if title else (lang.upper() if lang != "und" else f"Audio {a_idx + 1}")
+            audio_tracks.append({
+                "a_idx": a_idx,
+                "codec": codec,
+                "lang": lang,
+                "label": label,
+            })
 
     if width <= 0 or height <= 0:
         raise RuntimeError("No valid video stream found in source file")
 
-    return width, height, has_audio, duration, v_codec, pix_fmt, a_codec
+    return width, height, audio_tracks, duration, v_codec, pix_fmt
 
 
 def calc_target_dimensions(src_w, src_h, max_w, max_h, profile_name=""):
@@ -462,6 +471,53 @@ def get_dir_bytes(path):
             except OSError:
                 pass
     return total
+
+
+def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, step_idx, total_steps, done_items):
+    done_txt = f"\n✅ {', '.join(done_items)}" if done_items else ""
+    base_overall = int(((step_idx - 1) / max(1, total_steps)) * 100)
+
+    edit_tg(
+        status_msg_id,
+        header
+        + f"{next_spinner()} <b>{step_label}</b> ({step_idx}/{total_steps})\n"
+        + f"<code>{make_bar(0)}</code> <b>0%</b>\n\n"
+        + f"📊 <b>Overall</b>\n"
+        + f"<code>{make_bar(base_overall)}</code> <b>{base_overall}%</b>{done_txt}",
+    )
+
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
+    last_enc_edit = 0.0
+    cur_pct = 0
+    tail_logs = []
+
+    for raw_line in proc.stdout:
+        line = raw_line.strip()
+        if not line:
+            continue
+        tail_logs.append(line)
+        if len(tail_logs) > 25:
+            tail_logs.pop(0)
+        if line.startswith("out_time="):
+            sec = parse_ffmpeg_time(line.split("=", 1)[1].strip())
+            if duration > 0 and sec >= 0:
+                cur_pct = min(99, int((sec / duration) * 100))
+            now = time.time()
+            if now - last_enc_edit >= 5:
+                overall_pct = int((((step_idx - 1) + (cur_pct / 100.0)) / max(1, total_steps)) * 100)
+                edit_tg(
+                    status_msg_id,
+                    header
+                    + f"{next_spinner()} <b>{step_label}</b> ({step_idx}/{total_steps})\n"
+                    + f"<code>{make_bar(cur_pct)}</code> <b>{cur_pct}%</b>\n\n"
+                    + f"📊 <b>Overall</b>\n"
+                    + f"<code>{make_bar(overall_pct)}</code> <b>{overall_pct}%</b>{done_txt}",
+                )
+                last_enc_edit = now
+
+    ret = proc.wait()
+    if ret != 0:
+        raise RuntimeError(f"FFmpeg failed ({step_label}): " + " | ".join(tail_logs[-5:]))
 
 
 def main():
@@ -562,7 +618,6 @@ def main():
             dl_lock = threading.Lock()
 
             def s3_dl_cb(bytes_amount):
-                # boto3 downloads in parallel threads; serialize counter + edits
                 with dl_lock:
                     dl_state["done"] += bytes_amount
                     now = time.time()
@@ -609,8 +664,8 @@ def main():
             + f"<code>{make_bar(100)}</code> <b>100%</b>",
         )
 
-        # ---------------- Step 2: Encode ----------------
-        src_w, src_h, has_audio, duration, v_codec, pix_fmt, a_codec = probe_video(local_mp4)
+        # ---------------- Step 2: Separate Audio + Video-Only HLS ----------------
+        src_w, src_h, audio_tracks, duration, v_codec, pix_fmt = probe_video(local_mp4)
         long_side = max(src_w, src_h)
         short_side = min(src_w, src_h)
 
@@ -624,15 +679,69 @@ def main():
         if not selected:
             selected = [PROFILES[-1]]
 
-        master_lines = ["#EXTM3U", "#EXT-X-VERSION:3"]
-        total_q = len(selected)
+        master_lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-INDEPENDENT-SEGMENTS"]
+        total_steps = len(audio_tracks) + len(selected)
+        step_idx = 0
+        done_items = []
         done_q = []
 
+        # 2A: Extract each audio track once (copied, never re-encoded)
+        for t in audio_tracks:
+            step_idx += 1
+            a_idx = t["a_idx"]
+            a_dir_name = f"audio_{a_idx}"
+            a_dir = os.path.join(out_dir, a_dir_name)
+            os.makedirs(a_dir, exist_ok=True)
+
+            cmd = [
+                "ffmpeg", "-y", "-i", local_mp4,
+                "-map", f"0:a:{a_idx}",
+                "-vn", "-sn", "-dn",
+                "-c:a", "copy",
+                "-hls_time", "10",
+                "-hls_playlist_type", "vod",
+                "-hls_flags", "independent_segments",
+                "-hls_segment_filename", os.path.join(a_dir, "seg_%03d.ts"),
+                "-progress", "pipe:1",
+                "-nostats",
+                "-loglevel", "error",
+                os.path.join(a_dir, "index.m3u8"),
+            ]
+
+            run_ffmpeg_with_progress(
+                cmd, duration, status_msg_id, header,
+                f"Copying Audio ({t['label']})", step_idx, total_steps, done_items
+            )
+
+            a_playlist = os.path.join(a_dir, "index.m3u8")
+            if not os.path.exists(a_playlist) or os.path.getsize(a_playlist) == 0:
+                raise RuntimeError(f"FFmpeg produced no audio playlist for {t['label']}")
+
+            is_default = "YES" if a_idx == 0 else "NO"
+            master_lines.append(
+                f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="{t["label"]}",'
+                f'LANGUAGE="{t["lang"]}",DEFAULT={is_default},AUTOSELECT=YES,'
+                f'URI="{a_dir_name}/index.m3u8"'
+            )
+            done_items.append(f"Audio:{t['label']}")
+
+            done_overall = int((step_idx / max(1, total_steps)) * 100)
+            edit_tg(
+                status_msg_id,
+                header
+                + f"✅ <b>Done Audio ({t['label']})</b> ({step_idx}/{total_steps})\n"
+                + f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
+                + f"📊 <b>Overall</b>\n"
+                + f"<code>{make_bar(done_overall)}</code> <b>{done_overall}%</b>\n"
+                + f"✅ {', '.join(done_items)}",
+            )
+
+        # 2B: Generate Video-Only variants (-an) so audio is never duplicated
+        has_audio = len(audio_tracks) > 0
         for idx, p in enumerate(selected, start=1):
+            step_idx += 1
             pname = p["name"]
             out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"], pname)
-            done_txt = f"\n✅ {', '.join(done_q)}" if done_q else ""
-            base_overall = int(((idx - 1) / total_q) * 100)
 
             keep_original_top = (
                 idx == 1
@@ -641,15 +750,6 @@ def main():
             )
             action_label = "Direct Copying" if keep_original_top else "Encoding"
 
-            edit_tg(
-                status_msg_id,
-                header
-                + f"{next_spinner()} <b>{action_label} {pname}</b> ({idx}/{total_q})\n"
-                + f"<code>{make_bar(0)}</code> <b>0%</b>\n\n"
-                + f"📊 <b>Overall</b>\n"
-                + f"<code>{make_bar(base_overall)}</code> <b>{base_overall}%</b>{done_txt}",
-            )
-
             p_dir = os.path.join(out_dir, pname)
             os.makedirs(p_dir, exist_ok=True)
 
@@ -657,31 +757,26 @@ def main():
                 out_w, out_h = max(2, (src_w // 2) * 2), max(2, (src_h // 2) * 2)
                 cmd = [
                     "ffmpeg", "-y", "-i", local_mp4,
-                    "-map", "0:v:0", "-map", "0:a?",
-                    "-sn", "-dn",
+                    "-map", "0:v:0",
+                    "-an", "-sn", "-dn",
                     "-c:v", "copy",
                 ]
             else:
                 vf_filter = f"scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p"
                 cmd = [
                     "ffmpeg", "-y", "-threads", "0", "-i", local_mp4,
-                    "-map", "0:v:0", "-map", "0:a?",
-                    "-sn", "-dn",
+                    "-map", "0:v:0",
+                    "-an", "-sn", "-dn",
                     "-vf", vf_filter,
                     "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "main",
                     "-b:v", p["v_bitrate"], "-maxrate", p["v_bitrate"], "-bufsize", p["v_bitrate"],
                     "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
                 ]
 
-            # Dolby / original audio is never re-encoded
-            if has_audio:
-                cmd += ["-c:a", "copy"]
-            else:
-                cmd += ["-an"]
-
             cmd += [
                 "-hls_time", "10",
                 "-hls_playlist_type", "vod",
+                "-hls_flags", "independent_segments",
                 "-hls_segment_filename", os.path.join(p_dir, "seg_%03d.ts"),
                 "-progress", "pipe:1",
                 "-nostats",
@@ -689,58 +784,32 @@ def main():
                 os.path.join(p_dir, "index.m3u8"),
             ]
 
-            proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
-            last_enc_edit = 0.0
-            cur_pct = 0
-            tail_logs = []
-
-            for raw_line in proc.stdout:
-                line = raw_line.strip()
-                if not line:
-                    continue
-                tail_logs.append(line)
-                if len(tail_logs) > 25:
-                    tail_logs.pop(0)
-                if line.startswith("out_time="):
-                    sec = parse_ffmpeg_time(line.split("=", 1)[1].strip())
-                    if duration > 0 and sec >= 0:
-                        cur_pct = min(99, int((sec / duration) * 100))
-                    now = time.time()
-                    if now - last_enc_edit >= 5:
-                        overall_pct = int((((idx - 1) + (cur_pct / 100.0)) / total_q) * 100)
-                        edit_tg(
-                            status_msg_id,
-                            header
-                            + f"{next_spinner()} <b>{action_label} {pname}</b> ({idx}/{total_q})\n"
-                            + f"<code>{make_bar(cur_pct)}</code> <b>{cur_pct}%</b>\n\n"
-                            + f"📊 <b>Overall</b>\n"
-                            + f"<code>{make_bar(overall_pct)}</code> <b>{overall_pct}%</b>{done_txt}",
-                        )
-                        last_enc_edit = now
-
-            ret = proc.wait()
-            if ret != 0:
-                raise RuntimeError(f"FFmpeg failed ({pname}): " + " | ".join(tail_logs[-5:]))
+            run_ffmpeg_with_progress(
+                cmd, duration, status_msg_id, header,
+                f"{action_label} {pname}", step_idx, total_steps, done_items
+            )
 
             playlist_path = os.path.join(p_dir, "index.m3u8")
             if not os.path.exists(playlist_path) or os.path.getsize(playlist_path) == 0:
                 raise RuntimeError(f"FFmpeg produced no playlist for {pname}")
 
+            audio_attr = ',AUDIO="audio"' if has_audio else ""
             master_lines.append(
-                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={out_w}x{out_h},NAME="{pname}"'
+                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={out_w}x{out_h},NAME="{pname}"{audio_attr}'
             )
             master_lines.append(f"{pname}/index.m3u8")
             done_q.append(pname)
+            done_items.append(pname)
 
-            done_overall = int((idx / total_q) * 100)
+            done_overall = int((step_idx / max(1, total_steps)) * 100)
             edit_tg(
                 status_msg_id,
                 header
-                + f"✅ <b>Done {pname}</b> ({idx}/{total_q})\n"
+                + f"✅ <b>Done {pname}</b> ({step_idx}/{total_steps})\n"
                 + f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
                 + f"📊 <b>Overall</b>\n"
                 + f"<code>{make_bar(done_overall)}</code> <b>{done_overall}%</b>\n"
-                + f"✅ {', '.join(done_q)}",
+                + f"✅ {', '.join(done_items)}",
             )
 
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
@@ -844,16 +913,22 @@ def main():
 
         q_list = ", ".join(done_q)
         free_gb = max(0.0, 10.0 - (projected / (1024 ** 3)))
-        audio_note = "Original Dolby" if a_codec in DOLBY_CODECS else (
-            f"Original {a_codec.upper()}" if a_codec else "No audio"
-        )
+
+        if audio_tracks:
+            a_labels = []
+            for t in audio_tracks:
+                tag = "Dolby" if t["codec"] in DOLBY_CODECS else t["codec"].upper()
+                a_labels.append(f"{t['label']} ({tag})")
+            audio_note = ", ".join(a_labels) + " — Shared Separate Audio"
+        else:
+            audio_note = "No audio"
 
         msg = (
             f"✅ <b>HLS Ready!</b>\n"
             f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
             f"🎬 <b>Source:</b> <code>{FILE_KEY}</code> ({fmt_mb(orig_size)} → {fmt_mb(hls_size)})\n"
             f"🎚️ <b>Qualities:</b> {q_list}\n"
-            f"🔊 <b>Audio:</b> {audio_note} (copied, not re-encoded)\n"
+            f"🔊 <b>Audio:</b> {audio_note}\n"
             f"📦 <b>Bucket:</b> <b>{dst_acc['id']}</b> (Free: {free_gb:.2f} GB)\n"
             f"🗑️ <b>Old MP4:</b> {old_status}\n"
             f"🗄️ <b>DB Update:</b> {db_status}\n\n"
