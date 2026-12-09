@@ -1,4 +1,4 @@
-Import os
+import os
 import json
 import time
 import base64
@@ -312,6 +312,7 @@ def find_fallback_b2_account(exclude_id, needed_bytes):
         print("Fallback B2 lookup failed:", e)
         return None, None, 0
 
+    candidates = []
     for row in rows:
         bid = row.get("id")
         if not bid or bid == exclude_id:
@@ -332,10 +333,18 @@ def find_fallback_b2_account(exclude_id, needed_bytes):
             s3 = make_s3(acc)
             used = get_bucket_bytes(s3, bucket_name)
             if used + needed_bytes <= BUCKET_SAFE_BYTES:
-                return acc, s3, used
+                fill_pct = (used / BUCKET_LIMIT_BYTES) * 100.0
+                # Tier 0: 60-92% full (sweet spot), Tier 1: 25-60%, Tier 2: <25%
+                tier = 0 if 60 <= fill_pct <= 92 else (1 if fill_pct >= 25 else 2)
+                candidates.append((tier, abs(fill_pct - 70), -fill_pct, acc, s3, used))
         except Exception as e:
             print(f"Fallback check skipped for {bid}:", e)
-    return None, None, 0
+
+    if not candidates:
+        return None, None, 0
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    _, _, _, best_acc, best_s3, best_used = candidates[0]
+    return best_acc, best_s3, best_used
 
 
 def permanent_delete_s3_object(s3, bucket, key):
@@ -608,7 +617,7 @@ def main():
 
             keep_original_top = (
                 idx == 1
-                and v_codec in ("h264", "hevc")
+                and v_codec == "h264"  # HEVC -> .ts copy = seek glitch risk; re-encode cheyyadam safe
                 and pix_fmt == "yuv420p"
             )
             action_label = "Direct Copying" if keep_original_top else "Encoding"
@@ -629,7 +638,7 @@ def main():
                 out_w, out_h = max(2, (src_w // 2) * 2), max(2, (src_h // 2) * 2)
                 cmd = [
                     "ffmpeg", "-y", "-i", local_mp4,
-                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-map", "0:v:0", "-map", "0:a?",
                     "-sn", "-dn",
                     "-c:v", "copy",
                 ]
@@ -637,7 +646,7 @@ def main():
                 vf_filter = f"scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p"
                 cmd = [
                     "ffmpeg", "-y", "-threads", "0", "-i", local_mp4,
-                    "-map", "0:v:0", "-map", "0:a:0?",
+                    "-map", "0:v:0", "-map", "0:a?",
                     "-sn", "-dn",
                     "-vf", vf_filter,
                     "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "main",
@@ -865,4 +874,3 @@ def main():
 
 if __name__ == "__main__":
     main()
-Chudu edi code
