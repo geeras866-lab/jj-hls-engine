@@ -277,7 +277,13 @@ def make_s3(acc):
         endpoint_url=ep,
         aws_access_key_id=acc["key_id"],
         aws_secret_access_key=acc["app_key"],
-        config=Config(signature_version="s3v4", retries={"max_attempts": 3, "mode": "standard"}),
+        config=Config(
+            signature_version="s3v4",
+            connect_timeout=30,
+            read_timeout=60,
+            max_pool_connections=10,
+            retries={"max_attempts": 5, "mode": "standard"},
+        ),
     )
 
 
@@ -816,7 +822,7 @@ def main():
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
 
-        # ---------------- Step 3: Parallel Upload (8 Workers) ----------------
+        # ---------------- Step 3: Parallel Upload (4 Workers, put_object) ----------------
         hls_size = get_dir_bytes(out_dir)
         dst_used = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
         same_bucket = src_acc["id"] == dst_acc["id"]
@@ -882,21 +888,23 @@ def main():
         def upload_one(item):
             full_p, key, fname, fsize = item
             ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
-            for attempt in range(1, 5):
+            with open(full_p, "rb") as fh:
+                body = fh.read()
+            for attempt in range(1, 7):
                 try:
                     s3_client = get_thread_s3(force_new=(attempt > 1))
-                    s3_client.upload_file(
-                        full_p,
-                        dst_acc["bucket_name"],
-                        key,
-                        ExtraArgs={"ContentType": ctype},
+                    s3_client.put_object(
+                        Bucket=dst_acc["bucket_name"],
+                        Key=key,
+                        Body=body,
+                        ContentType=ctype,
                     )
                     break
                 except Exception as up_err:
-                    print(f"Upload retry {attempt}/4 failed for {key}: {up_err}")
-                    if attempt == 4:
+                    print(f"Upload retry {attempt}/6 failed for {key}: {up_err}")
+                    if attempt == 6:
                         raise
-                    time.sleep(2 * attempt)
+                    time.sleep(min(15, 2 * attempt))
 
             with up_lock:
                 up_state["done_files"] += 1
@@ -915,7 +923,7 @@ def main():
                         + f"({fmt_mb(db)} / {fmt_mb(total_up_bytes)})",
                     )
 
-        with ThreadPoolExecutor(max_workers=8) as pool:
+        with ThreadPoolExecutor(max_workers=4) as pool:
             futures = [pool.submit(upload_one, item) for item in ts_files]
             for fut in as_completed(futures):
                 fut.result()
