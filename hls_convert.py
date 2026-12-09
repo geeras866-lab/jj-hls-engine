@@ -6,7 +6,6 @@ import hashlib
 import shutil
 import subprocess
 import threading
-from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 import requests
 import boto3
@@ -281,7 +280,6 @@ def make_s3(acc):
             signature_version="s3v4",
             connect_timeout=30,
             read_timeout=60,
-            max_pool_connections=10,
             retries={"max_attempts": 5, "mode": "standard"},
         ),
     )
@@ -525,6 +523,70 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
     ret = proc.wait()
     if ret != 0:
         raise RuntimeError(f"FFmpeg failed ({step_label}): " + " | ".join(tail_logs[-5:]))
+
+
+def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total_up_bytes):
+    env = os.environ.copy()
+    env["RCLONE_CONFIG_B2DST_TYPE"] = "b2"
+    env["RCLONE_CONFIG_B2DST_ACCOUNT"] = dst_acc["key_id"]
+    env["RCLONE_CONFIG_B2DST_KEY"] = dst_acc["app_key"]
+
+    remote_dest = f"b2dst:{dst_acc['bucket_name']}/{hls_prefix}"
+
+    def run_rclone(extra_args, label):
+        cmd = [
+            "rclone", "copy", out_dir, remote_dest,
+            "--transfers", "12",
+            "--checkers", "8",
+            "--retries", "20",
+            "--low-level-retries", "30",
+            "--retries-sleep", "3s",
+            "--b2-hard-delete",
+            "--stats", "5s",
+            "--stats-one-line",
+            "--use-json-log",
+            *extra_args,
+        ]
+        proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=env)
+        last_edit = 0.0
+        tail = []
+        for raw in proc.stdout:
+            line = raw.strip()
+            if not line:
+                continue
+            tail.append(line)
+            if len(tail) > 20:
+                tail.pop(0)
+            now = time.time()
+            if now - last_edit >= 5:
+                try:
+                    data = json.loads(line)
+                    stats = data.get("stats") or {}
+                    done_b = int(stats.get("bytes") or 0)
+                    pct = min(99, int((done_b / max(1, total_up_bytes)) * 100))
+                    edit_tg(
+                        status_msg_id,
+                        header
+                        + f"{next_spinner()} <b>Step 3/3: {label}...</b>\n"
+                        + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> "
+                        + f"({fmt_mb(done_b)} / {fmt_mb(total_up_bytes)})",
+                    )
+                    last_edit = now
+                except Exception:
+                    pass
+        if proc.wait() != 0:
+            raise RuntimeError(f"rclone failed ({label}): " + " | ".join(tail[-3:]))
+
+    edit_tg(
+        status_msg_id,
+        header
+        + f"{next_spinner()} <b>Step 3/3: Uploading Video/Audio Segments...</b>\n"
+        + f"<code>{make_bar(0)}</code> <b>0%</b> (0.0 MB / {fmt_mb(total_up_bytes)})",
+    )
+    # 1) Upload all .ts segments first
+    run_rclone(["--exclude", "*.m3u8"], "Uploading Video/Audio Segments")
+    # 2) Upload .m3u8 playlists last
+    run_rclone(["--include", "*.m3u8"], "Uploading Playlists")
 
 
 def main():
@@ -822,8 +884,11 @@ def main():
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
 
-        # ---------------- Step 3: Parallel Upload (4 Workers, put_object) ----------------
+        # ---------------- Step 3: Fast Fail-Proof Upload via Rclone (B2 Native API) ----------------
         hls_size = get_dir_bytes(out_dir)
+        if hls_size <= 0:
+            raise RuntimeError("No HLS files were produced")
+
         dst_used = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
         same_bucket = src_acc["id"] == dst_acc["id"]
         projected = (dst_used - orig_size + hls_size) if same_bucket else (dst_used + hls_size)
@@ -850,87 +915,7 @@ def main():
         base_no_ext = os.path.splitext(FILE_KEY)[0]
         hls_prefix = f"hls/{base_no_ext}"
 
-        upload_list = []
-        total_up_bytes = 0
-        for root, _, files in os.walk(out_dir):
-            for fname in files:
-                full_p = os.path.join(root, fname)
-                rel_p = os.path.relpath(full_p, out_dir).replace("\\", "/")
-                fsize = os.path.getsize(full_p)
-                total_up_bytes += fsize
-                upload_list.append((full_p, f"{hls_prefix}/{rel_p}", fname, fsize))
-
-        if not upload_list:
-            raise RuntimeError("No HLS files were produced")
-
-        total_files = len(upload_list)
-
-        edit_tg(
-            status_msg_id,
-            header
-            + f"{next_spinner()} <b>Step 3/3: Uploading HLS...</b> (0/{total_files})\n"
-            + f"<code>{make_bar(0)}</code> <b>0%</b> (0.0 MB / {fmt_mb(total_up_bytes)})",
-        )
-
-        # Upload .ts segments first, .m3u8 playlists last
-        ts_files = [u for u in upload_list if not u[2].endswith(".m3u8")]
-        m3u8_files = [u for u in upload_list if u[2].endswith(".m3u8")]
-
-        up_lock = threading.Lock()
-        up_state = {"done_files": 0, "done_bytes": 0, "last_edit": 0.0}
-        thread_local = threading.local()
-
-        def get_thread_s3(force_new=False):
-            if force_new or not hasattr(thread_local, "s3"):
-                thread_local.s3 = make_s3(dst_acc)
-            return thread_local.s3
-
-        def upload_one(item):
-            full_p, key, fname, fsize = item
-            ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
-            with open(full_p, "rb") as fh:
-                body = fh.read()
-            for attempt in range(1, 7):
-                try:
-                    s3_client = get_thread_s3(force_new=(attempt > 1))
-                    s3_client.put_object(
-                        Bucket=dst_acc["bucket_name"],
-                        Key=key,
-                        Body=body,
-                        ContentType=ctype,
-                    )
-                    break
-                except Exception as up_err:
-                    print(f"Upload retry {attempt}/6 failed for {key}: {up_err}")
-                    if attempt == 6:
-                        raise
-                    time.sleep(min(15, 2 * attempt))
-
-            with up_lock:
-                up_state["done_files"] += 1
-                up_state["done_bytes"] += fsize
-                now = time.time()
-                if now - up_state["last_edit"] >= 5 or up_state["done_files"] == total_files:
-                    up_state["last_edit"] = now
-                    df = up_state["done_files"]
-                    db = up_state["done_bytes"]
-                    pct = int((db / max(1, total_up_bytes)) * 100)
-                    edit_tg(
-                        status_msg_id,
-                        header
-                        + f"{next_spinner()} <b>Step 3/3: Uploading HLS...</b> ({df}/{total_files})\n"
-                        + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> "
-                        + f"({fmt_mb(db)} / {fmt_mb(total_up_bytes)})",
-                    )
-
-        with ThreadPoolExecutor(max_workers=4) as pool:
-            futures = [pool.submit(upload_one, item) for item in ts_files]
-            for fut in as_completed(futures):
-                fut.result()
-
-            m3u8_futures = [pool.submit(upload_one, item) for item in m3u8_files]
-            for fut in as_completed(m3u8_futures):
-                fut.result()
+        upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, hls_size)
 
         # ---------------- DB update first, delete only after ----------------
         stream_id = f"{dst_acc['id']}/{hls_prefix}/master.m3u8"
