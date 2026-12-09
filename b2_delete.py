@@ -206,6 +206,13 @@ def list_b2_versions(auth, bucket_id, prefix=None):
     return versions
 
 
+def matches_target(file_name, delete_prefix, is_folder):
+    trimmed = delete_prefix.rstrip("/")
+    if is_folder:
+        return file_name.startswith(delete_prefix) or file_name == trimmed
+    return file_name == delete_prefix
+
+
 def delete_single_version(auth, file_name, file_id):
     for attempt in range(1, 5):
         r = requests.post(
@@ -281,12 +288,10 @@ def main():
     bucket_id = acc["bucket_id"]
     trimmed_prefix = DELETE_PREFIX.rstrip("/")
 
-    # Count initial matching versions/size for accurate reporting
     initial_versions = list_b2_versions(auth, bucket_id, trimmed_prefix)
     matching_initial = [
         v for v in initial_versions
-        if (v["fileName"].startswith(DELETE_PREFIX) or v["fileName"] == trimmed_prefix)
-        if IS_FOLDER else (v["fileName"] == DELETE_PREFIX)
+        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER)
     ]
     initial_count = len(matching_initial)
     initial_bytes = sum(v["size"] for v in matching_initial if v["action"] == "upload")
@@ -300,7 +305,6 @@ def main():
         f"<i>Wiping all segments, playlists & hidden markers...</i>",
     )
 
-    # Step 1: Fast parallel rclone --b2-hard-delete
     env = os.environ.copy()
     env["RCLONE_CONFIG_B2DST_TYPE"] = "b2"
     env["RCLONE_CONFIG_B2DST_ACCOUNT"] = acc["key_id"]
@@ -332,12 +336,10 @@ def main():
         if "not found" not in err_low and "doesn't exist" not in err_low:
             print("Rclone stderr warning:", res.stderr[-400:])
 
-    # Step 2: Sweep any leftover hidden versions or delete markers via B2 Native API
     leftover_all = list_b2_versions(auth, bucket_id, trimmed_prefix)
     leftovers = [
         v for v in leftover_all
-        if ((v["fileName"].startswith(DELETE_PREFIX) or v["fileName"] == trimmed_prefix) if IS_FOLDER else (v["fileName"] == DELETE_PREFIX))
-        and v["fileId"]
+        if matches_target(v["fileName"], DELETE_PREFIX, IS_FOLDER) and v["fileId"]
     ]
     if leftovers:
         with ThreadPoolExecutor(max_workers=12) as pool:
@@ -345,7 +347,6 @@ def main():
             for fut in as_completed(futs):
                 fut.result()
 
-    # Step 3: Clean Supabase tracking records & recalculate exact bucket storage
     cleanup_supabase_records(B2_ID, DELETE_PREFIX, IS_FOLDER)
 
     all_bucket_versions = list_b2_versions(auth, bucket_id, None)
