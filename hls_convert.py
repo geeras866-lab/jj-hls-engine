@@ -281,6 +281,45 @@ def get_bucket_bytes(s3, bucket):
     return total
 
 
+def find_fallback_b2_account(exclude_id, needed_bytes):
+    r = requests.get(
+        f"{SUPABASE_URL}/rest/v1/b2_accounts?select=*&order=created_at.asc",
+        headers=sb_headers(),
+        timeout=15,
+    )
+    r.raise_for_status()
+    candidates = []
+    for row in r.json() or []:
+        bid = row["id"]
+        if bid == exclude_id:
+            continue
+        try:
+            key_id = decrypt_vault_text(row.get("key_id"))
+            app_key = decrypt_vault_text(row.get("app_key"))
+            bucket_name = decrypt_vault_text(row.get("bucket_name"))
+            endpoint = get_b2_s3_endpoint(key_id, app_key)
+            acc = {
+                "id": bid,
+                "key_id": key_id,
+                "app_key": app_key,
+                "bucket_name": bucket_name,
+                "endpoint": endpoint,
+            }
+            s3 = make_s3(acc)
+            used = get_bucket_bytes(s3, bucket_name)
+            if used + needed_bytes <= 9.85 * (1024**3):
+                fill_pct = (used / (10.0 * (1024**3))) * 100.0
+                tier = 0 if 60 <= fill_pct <= 92 else (1 if fill_pct >= 25 else 2)
+                candidates.append((tier, abs(fill_pct - 70), -fill_pct, acc, s3, used))
+        except Exception as e:
+            print(f"Skip {bid}:", e)
+    if not candidates:
+        return None, None, 0
+    candidates.sort(key=lambda x: (x[0], x[1], x[2]))
+    _, _, _, best_acc, best_s3, best_used = candidates[0]
+    return best_acc, best_s3, best_used
+
+
 def permanent_delete_s3_object(s3, bucket, key):
     deleted_count = 0
     try:
@@ -598,8 +637,22 @@ def main():
         projected = (dst_used - orig_size + hls_size) if same_bucket else (dst_used + hls_size)
 
         if projected > 9.85 * (1024**3):
-            raise RuntimeError(
-                f"Space low in {dst_acc['id']}: projected {projected/(1024**3):.2f} GB / 10 GB. Choose another B2 account."
+            fb_acc, fb_s3, fb_used = find_fallback_b2_account(dst_acc["id"], hls_size)
+            if not fb_acc:
+                raise RuntimeError(
+                    f"Space low in {dst_acc['id']}: projected {projected/(1024**3):.2f} GB / 10 GB. No other B2 has space!"
+                )
+            old_dst = dst_acc["id"]
+            dst_acc, dst_s3 = fb_acc, fb_s3
+            projected = fb_used + hls_size
+            header = (
+                f"🎬 <b>HLS Converter ({mode_badge})</b>\n"
+                f"📄 <code>{FILE_KEY}</code>\n"
+                f"📦 <b>{src_acc['id']}</b> → <b>{dst_acc['id']}</b> (Auto-Switched from {old_dst})\n\n"
+            )
+            edit_tg(
+                status_msg_id,
+                header + f"🔄 <b>{old_dst}</b> space full! Switched upload → <b>{dst_acc['id']}</b>...",
             )
 
         base_no_ext = os.path.splitext(FILE_KEY)[0]
