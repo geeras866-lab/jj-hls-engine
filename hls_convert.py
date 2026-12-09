@@ -530,14 +530,12 @@ def main():
             done_txt = f"\n✅ {', '.join(done_q)}" if done_q else ""
             base_overall = int(((idx - 1) / total_q) * 100)
 
-            can_copy_1080 = (
-                pname == "1080p"
-                and v_codec == "h264"
+            keep_original_top = (
+                idx == 1
+                and v_codec in ("h264", "hevc")
                 and pix_fmt == "yuv420p"
-                and src_w <= 1920
-                and src_h <= 1080
             )
-            action_label = "Fast Copying" if can_copy_1080 else "Encoding"
+            action_label = "Direct Copying" if keep_original_top else "Encoding"
 
             edit_tg(
                 status_msg_id,
@@ -551,7 +549,8 @@ def main():
             p_dir = os.path.join(out_dir, pname)
             os.makedirs(p_dir, exist_ok=True)
 
-            if can_copy_1080:
+            if keep_original_top:
+                out_w, out_h = max(2, (src_w // 2) * 2), max(2, (src_h // 2) * 2)
                 cmd = ["ffmpeg", "-y", "-i", local_mp4, "-sn", "-c:v", "copy"]
             else:
                 vf_filter = f"scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p"
@@ -682,7 +681,7 @@ def main():
         for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
             ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
             uploaded_ok = False
-            for attempt in range(1, 4):
+            for attempt in range(1, 5):
                 try:
                     dst_s3.upload_file(
                         full_p,
@@ -693,10 +692,11 @@ def main():
                     uploaded_ok = True
                     break
                 except Exception as up_err:
-                    print(f"Upload retry {attempt}/3 failed for {key}: {up_err}")
-                    if attempt == 3:
+                    print(f"Upload retry {attempt}/4 failed for {key}: {up_err}")
+                    dst_s3 = make_s3(dst_acc)
+                    if attempt == 4:
                         raise
-                    time.sleep(3 * attempt)
+                    time.sleep(2 * attempt)
 
             if uploaded_ok:
                 done_up_bytes += fsize
