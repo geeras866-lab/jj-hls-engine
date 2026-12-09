@@ -6,6 +6,7 @@ import hashlib
 import shutil
 import subprocess
 import threading
+from concurrent.futures import ThreadPoolExecutor, as_completed
 from urllib.parse import quote
 import requests
 import boto3
@@ -815,7 +816,7 @@ def main():
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
 
-        # ---------------- Step 3: Upload ----------------
+        # ---------------- Step 3: Parallel Upload (8 Workers) ----------------
         hls_size = get_dir_bytes(out_dir)
         dst_used = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
         same_bucket = src_acc["id"] == dst_acc["id"]
@@ -857,8 +858,6 @@ def main():
             raise RuntimeError("No HLS files were produced")
 
         total_files = len(upload_list)
-        done_up_bytes = 0
-        last_edit = 0.0
 
         edit_tg(
             status_msg_id,
@@ -867,11 +866,26 @@ def main():
             + f"<code>{make_bar(0)}</code> <b>0%</b> (0.0 MB / {fmt_mb(total_up_bytes)})",
         )
 
-        for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
+        # Upload .ts segments first, .m3u8 playlists last
+        ts_files = [u for u in upload_list if not u[2].endswith(".m3u8")]
+        m3u8_files = [u for u in upload_list if u[2].endswith(".m3u8")]
+
+        up_lock = threading.Lock()
+        up_state = {"done_files": 0, "done_bytes": 0, "last_edit": 0.0}
+        thread_local = threading.local()
+
+        def get_thread_s3(force_new=False):
+            if force_new or not hasattr(thread_local, "s3"):
+                thread_local.s3 = make_s3(dst_acc)
+            return thread_local.s3
+
+        def upload_one(item):
+            full_p, key, fname, fsize = item
             ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
             for attempt in range(1, 5):
                 try:
-                    dst_s3.upload_file(
+                    s3_client = get_thread_s3(force_new=(attempt > 1))
+                    s3_client.upload_file(
                         full_p,
                         dst_acc["bucket_name"],
                         key,
@@ -882,21 +896,33 @@ def main():
                     print(f"Upload retry {attempt}/4 failed for {key}: {up_err}")
                     if attempt == 4:
                         raise
-                    dst_s3 = make_s3(dst_acc)
                     time.sleep(2 * attempt)
 
-            done_up_bytes += fsize
-            now = time.time()
-            if now - last_edit >= 5 or i == total_files:
-                pct = int((done_up_bytes / max(1, total_up_bytes)) * 100)
-                edit_tg(
-                    status_msg_id,
-                    header
-                    + f"{next_spinner()} <b>Step 3/3: Uploading HLS...</b> ({i}/{total_files})\n"
-                    + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> "
-                    + f"({fmt_mb(done_up_bytes)} / {fmt_mb(total_up_bytes)})",
-                )
-                last_edit = now
+            with up_lock:
+                up_state["done_files"] += 1
+                up_state["done_bytes"] += fsize
+                now = time.time()
+                if now - up_state["last_edit"] >= 5 or up_state["done_files"] == total_files:
+                    up_state["last_edit"] = now
+                    df = up_state["done_files"]
+                    db = up_state["done_bytes"]
+                    pct = int((db / max(1, total_up_bytes)) * 100)
+                    edit_tg(
+                        status_msg_id,
+                        header
+                        + f"{next_spinner()} <b>Step 3/3: Uploading HLS...</b> ({df}/{total_files})\n"
+                        + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> "
+                        + f"({fmt_mb(db)} / {fmt_mb(total_up_bytes)})",
+                    )
+
+        with ThreadPoolExecutor(max_workers=8) as pool:
+            futures = [pool.submit(upload_one, item) for item in ts_files]
+            for fut in as_completed(futures):
+                fut.result()
+
+            m3u8_futures = [pool.submit(upload_one, item) for item in m3u8_files]
+            for fut in as_completed(m3u8_futures):
+                fut.result()
 
         # ---------------- DB update first, delete only after ----------------
         stream_id = f"{dst_acc['id']}/{hls_prefix}/master.m3u8"
