@@ -281,6 +281,25 @@ def get_bucket_bytes(s3, bucket):
     return total
 
 
+def permanent_delete_s3_object(s3, bucket, key):
+    deleted_count = 0
+    try:
+        paginator = s3.get_paginator("list_object_versions")
+        for page in paginator.paginate(Bucket=bucket, Prefix=key):
+            for v in page.get("Versions", []):
+                if v.get("Key") == key:
+                    s3.delete_object(Bucket=bucket, Key=key, VersionId=v["VersionId"])
+                    deleted_count += 1
+            for m in page.get("DeleteMarkers", []):
+                if m.get("Key") == key:
+                    s3.delete_object(Bucket=bucket, Key=key, VersionId=m["VersionId"])
+                    deleted_count += 1
+    except Exception:
+        pass
+    if deleted_count == 0:
+        s3.delete_object(Bucket=bucket, Key=key)
+
+
 def probe_video(path):
     cmd = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
     data = json.loads(subprocess.check_output(cmd).decode("utf-8"))
@@ -627,9 +646,9 @@ def main():
                 )
                 last_edit = now
 
-        old_status = "Deleted"
+        old_status = "Permanently Deleted"
         try:
-            src_s3.delete_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
+            permanent_delete_s3_object(src_s3, src_acc["bucket_name"], FILE_KEY)
         except Exception as e:
             print("Delete old MP4 warning:", e)
             old_status = f"Kept ({e})"
