@@ -269,7 +269,7 @@ def make_s3(acc):
         endpoint_url=ep,
         aws_access_key_id=acc["key_id"],
         aws_secret_access_key=acc["app_key"],
-        config=Config(signature_version="s3v4"),
+        config=Config(signature_version="s3v4", retries={"max_attempts": 3, "mode": "standard"}),
     )
 
 
@@ -681,13 +681,25 @@ def main():
 
         for i, (full_p, key, fname, fsize) in enumerate(upload_list, start=1):
             ctype = "application/vnd.apple.mpegurl" if fname.endswith(".m3u8") else "video/mp2t"
-            dst_s3.upload_file(
-                full_p,
-                dst_acc["bucket_name"],
-                key,
-                ExtraArgs={"ContentType": ctype},
-            )
-            done_up_bytes += fsize
+            uploaded_ok = False
+            for attempt in range(1, 4):
+                try:
+                    dst_s3.upload_file(
+                        full_p,
+                        dst_acc["bucket_name"],
+                        key,
+                        ExtraArgs={"ContentType": ctype},
+                    )
+                    uploaded_ok = True
+                    break
+                except Exception as up_err:
+                    print(f"Upload retry {attempt}/3 failed for {key}: {up_err}")
+                    if attempt == 3:
+                        raise
+                    time.sleep(3 * attempt)
+
+            if uploaded_ok:
+                done_up_bytes += fsize
             now = time.time()
             if now - last_edit >= 5 or i == total_files:
                 pct = int((done_up_bytes / max(1, total_up_bytes)) * 100)
