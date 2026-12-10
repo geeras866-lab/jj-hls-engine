@@ -5,11 +5,9 @@ import base64
 import hashlib
 import shutil
 import subprocess
-import threading
 from urllib.parse import quote
 import requests
 import boto3
-from boto3.s3.transfer import TransferConfig
 from botocore.config import Config
 from cryptography.hazmat.primitives.ciphers.aead import AESGCM
 
@@ -524,6 +522,57 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
         raise RuntimeError(f"FFmpeg failed ({step_label}): " + " | ".join(tail_logs[-5:]))
 
 
+def download_file_rclone(src_acc, file_key, local_mp4, status_msg_id, header):
+    r_env = os.environ.copy()
+    r_env["RCLONE_CONFIG_B2SRC_TYPE"] = "b2"
+    r_env["RCLONE_CONFIG_B2SRC_ACCOUNT"] = src_acc["key_id"]
+    r_env["RCLONE_CONFIG_B2SRC_KEY"] = src_acc["app_key"]
+
+    remote_src = f"b2src:{src_acc['bucket_name']}/{file_key}"
+    cmd = [
+        "rclone", "copyto", remote_src, local_mp4,
+        "--retries", "5",
+        "--low-level-retries", "10",
+        "--stats", "5s",
+        "--use-json-log",
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=r_env)
+    last_edit = 0.0
+    tail = []
+    for raw in proc.stdout:
+        line = raw.strip()
+        if not line:
+            continue
+        tail.append(line)
+        if len(tail) > 20:
+            tail.pop(0)
+        now = time.time()
+        if now - last_edit >= 5:
+            try:
+                data = json.loads(line)
+                stats = data.get("stats") or {}
+                done_b = int(stats.get("bytes") or 0)
+                total_b = int(stats.get("totalBytes") or 0)
+                if total_b > 0:
+                    pct = min(99, int((done_b / total_b) * 100))
+                    edit_tg(
+                        status_msg_id,
+                        header
+                        + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b>\n"
+                        + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> ({fmt_mb(done_b)} / {fmt_mb(total_b)})",
+                    )
+                else:
+                    edit_tg(
+                        status_msg_id,
+                        header + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b> ({fmt_mb(done_b)})",
+                    )
+                last_edit = now
+            except Exception:
+                pass
+    if proc.wait() != 0:
+        raise RuntimeError("B2 Native Download failed: " + " | ".join(tail[-3:]))
+
+
 def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total_up_bytes):
     env = os.environ.copy()
     env["RCLONE_CONFIG_B2DST_TYPE"] = "b2"
@@ -664,59 +713,15 @@ def main():
                                             last_dl_edit = now
 
                                 if total_dl > 0 and os.path.getsize(local_mp4) != total_dl:
-                                    print("Worker download incomplete, falling back to S3")
+                                    print("Worker download incomplete, falling back to rclone B2 Native")
                                     downloaded = False
                                 else:
                                     downloaded = True
             except Exception as e:
-                print("Worker download fallback to S3:", e)
+                print("Worker download fallback to rclone B2 Native:", e)
 
         if not downloaded:
-            total_dl = 0
-            try:
-                head = src_s3.head_object(Bucket=src_acc["bucket_name"], Key=FILE_KEY)
-                total_dl = int(head.get("ContentLength") or 0)
-            except Exception as e:
-                print("head_object warning:", e)
-
-            dl_state = {"done": 0, "last": 0.0}
-            dl_lock = threading.Lock()
-
-            def s3_dl_cb(bytes_amount):
-                with dl_lock:
-                    dl_state["done"] += bytes_amount
-                    now = time.time()
-                    if now - dl_state["last"] < 5:
-                        return
-                    dl_state["last"] = now
-                    done_b = dl_state["done"]
-                if total_dl > 0:
-                    dl_pct = min(99, int((done_b / total_dl) * 100))
-                    edit_tg(
-                        status_msg_id,
-                        header
-                        + f"{next_spinner()} <b>Step 1/3: Downloading...</b>\n"
-                        + f"<code>{make_bar(dl_pct)}</code> <b>{dl_pct}%</b> "
-                        + f"({fmt_mb(done_b)} / {fmt_mb(total_dl)})",
-                    )
-                else:
-                    edit_tg(
-                        status_msg_id,
-                        header + f"{next_spinner()} <b>Step 1/3: Downloading...</b> ({fmt_mb(done_b)})",
-                    )
-
-            src_s3.download_file(
-                src_acc["bucket_name"],
-                FILE_KEY,
-                local_mp4,
-                Callback=s3_dl_cb,
-                Config=TransferConfig(max_concurrency=4, use_threads=True),
-            )
-
-            if total_dl > 0 and os.path.getsize(local_mp4) != total_dl:
-                raise RuntimeError(
-                    f"Download size mismatch: got {os.path.getsize(local_mp4)}, expected {total_dl}"
-                )
+            download_file_rclone(src_acc, FILE_KEY, local_mp4, status_msg_id, header)
 
         orig_size = os.path.getsize(local_mp4)
         if orig_size <= 0:
@@ -892,7 +897,6 @@ def main():
             raise RuntimeError("No HLS files were produced")
 
         dst_used = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
-        # Peak space check: source MP4 is only deleted AFTER upload finishes
         projected = dst_used + hls_size
 
         if projected > BUCKET_SAFE_BYTES:
