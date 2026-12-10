@@ -143,11 +143,42 @@ def get_all_supabase_stores():
     return stores
 
 
-def update_media_records_with_hls(old_b2_id, old_file_key, new_stream_id, dst_bucket_name, hls_size):
+def detect_audio_badge(audio_tracks, file_key=""):
+    has_atmos = False
+    has_dolby = False
+
+    for t in audio_tracks or []:
+        codec = (t.get("codec") or "").lower()
+        label = (t.get("label") or "").lower()
+        channels = int(t.get("channels") or 0)
+        if "atmos" in label or codec == "truehd":
+            has_atmos = True
+        elif codec in ("ac3", "eac3", "dts") or channels >= 6 or "5.1" in label or "dolby" in label:
+            has_dolby = True
+
+    if not has_atmos and not has_dolby and file_key:
+        fk = file_key.lower()
+        if "atmos" in fk or "truehd" in fk:
+            has_atmos = True
+        elif any(k in fk for k in ("ddp", "eac3", "ac3", "dolby", "dts", "5.1", "7.1")):
+            has_dolby = True
+
+    if has_atmos:
+        return "Dolby Atmos Audio"
+    if has_dolby:
+        return "Dolby 5.1 Audio"
+    return None
+
+
+def update_media_records_with_hls(old_b2_id, old_file_key, new_stream_id, dst_bucket_name, hls_size, audio_badge=None):
     old_full = f"{old_b2_id}/{old_file_key}"
     candidates = [old_full, old_file_key]
     updated_hits = []
     stores = get_all_supabase_stores()
+
+    patch_payload = {col: new_stream_id}
+    if audio_badge:
+        patch_payload["audio_badge"] = audio_badge
 
     for st in stores:
         for table in ("movies", "episodes"):
@@ -160,10 +191,13 @@ def update_media_records_with_hls(old_b2_id, old_file_key, new_stream_id, dst_bu
                             rows = res.json() or []
                             if rows:
                                 patch_url = f"{st['url']}/rest/v1/{table}?{col}=eq.{quote(cand)}"
+                                row_patch = {col: new_stream_id}
+                                if audio_badge:
+                                    row_patch["audio_badge"] = audio_badge
                                 p_res = requests.patch(
                                     patch_url,
                                     headers=sb_headers(st["key"]),
-                                    json={col: new_stream_id},
+                                    json=row_patch,
                                     timeout=15,
                                 )
                                 if p_res.ok:
@@ -284,8 +318,6 @@ def make_s3(acc):
 
 
 def get_bucket_bytes(s3, bucket):
-    """Count current objects AND stored old versions: B2 keeps versions by
-    default and they still consume the 10 GB quota."""
     total = 0
     try:
         for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket):
@@ -403,11 +435,13 @@ def probe_video(path):
             lang = (tags.get("language") or "und").strip().lower()
             title = (tags.get("title") or "").strip().replace('"', "")
             codec = (s.get("codec_name") or "").lower()
+            channels = int(s.get("channels") or 0)
             a_idx = len(audio_tracks)
             label = title if title else (lang.upper() if lang != "und" else f"Audio {a_idx + 1}")
             audio_tracks.append({
                 "a_idx": a_idx,
                 "codec": codec,
+                "channels": channels,
                 "lang": lang,
                 "label": label,
             })
@@ -523,7 +557,6 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
 
 
 def download_file_via_worker(active_worker_url, app_secret, src_b2_id, file_key, local_mp4, status_msg_id, header):
-    """Strict Cloudflare Worker download with Range-resume retries (Zero direct B2 hits)."""
     if not active_worker_url or not app_secret:
         raise RuntimeError("Missing STREAM_WORKER_URL or APP_SECRET (Cloudflare Worker download required)")
 
@@ -703,7 +736,6 @@ def main():
         out_dir = "work/hls"
         os.makedirs(out_dir, exist_ok=True)
 
-        # ---------------- Step 1: Strict Cloudflare Worker Download ----------------
         edit_tg(
             status_msg_id,
             header + f"{next_spinner()} <b>Step 1/3: Downloading (Cloudflare)...</b>\n<code>{make_bar(0)}</code> <b>0%</b>",
@@ -724,7 +756,6 @@ def main():
             + f"<code>{make_bar(100)}</code> <b>100%</b>",
         )
 
-        # ---------------- Step 2: Separate Audio + Video-Only HLS ----------------
         src_w, src_h, audio_tracks, duration, v_codec, pix_fmt = probe_video(local_mp4)
         long_side = max(src_w, src_h)
         short_side = min(src_w, src_h)
@@ -745,7 +776,6 @@ def main():
         done_items = []
         done_q = []
 
-        # 2A: Extract each audio track once
         for t in audio_tracks:
             step_idx += 1
             a_idx = t["a_idx"]
@@ -799,7 +829,6 @@ def main():
                 + f"✅ {', '.join(done_items)}",
             )
 
-        # 2B: Generate Video-Only variants (-an)
         has_audio = len(audio_tracks) > 0
         for idx, p in enumerate(selected, start=1):
             step_idx += 1
@@ -881,7 +910,6 @@ def main():
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
 
-        # ---------------- Step 3: Fast Fail-Proof Upload via Rclone (B2 Native API) ----------------
         hls_size = get_dir_bytes(out_dir)
         if hls_size <= 0:
             raise RuntimeError("No HLS files were produced")
@@ -913,10 +941,10 @@ def main():
 
         upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, hls_size)
 
-        # ---------------- DB update first, delete only after ----------------
         stream_id = f"{dst_acc['id']}/{hls_prefix}/master.m3u8"
+        audio_badge = detect_audio_badge(audio_tracks, FILE_KEY)
         db_status = update_media_records_with_hls(
-            src_acc["id"], FILE_KEY, stream_id, dst_acc["bucket_name"], hls_size
+            src_acc["id"], FILE_KEY, stream_id, dst_acc["bucket_name"], hls_size, audio_badge
         )
 
         old_status = "Permanently Deleted"
