@@ -280,7 +280,7 @@ def make_s3(acc):
             signature_version="s3v4",
             connect_timeout=30,
             read_timeout=60,
-            retries={"max_attempts": 5, "mode": "standard"},
+            retries={"max_attempts": 10, "mode": "adaptive"},
         ),
     )
 
@@ -339,7 +339,6 @@ def find_fallback_b2_account(exclude_id, needed_bytes):
             used = get_bucket_bytes(s3, bucket_name)
             if used + needed_bytes <= BUCKET_SAFE_BYTES:
                 fill_pct = (used / BUCKET_LIMIT_BYTES) * 100.0
-                # Tier 0: 60-92% full (sweet spot), Tier 1: 25-60%, Tier 2: <25%
                 tier = 0 if 60 <= fill_pct <= 92 else (1 if fill_pct >= 25 else 2)
                 candidates.append((tier, abs(fill_pct - 70), -fill_pct, acc, s3, used))
         except Exception as e:
@@ -536,8 +535,8 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
     def run_rclone(extra_args, label):
         cmd = [
             "rclone", "copy", out_dir, remote_dest,
-            "--transfers", "16",
-            "--checkers", "12",
+            "--transfers", "8",
+            "--checkers", "6",
             "--retries", "20",
             "--low-level-retries", "30",
             "--retries-sleep", "3s",
@@ -582,9 +581,7 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
         + f"{next_spinner()} <b>Step 3/3: Uploading Video/Audio Segments...</b>\n"
         + f"<code>{make_bar(0)}</code> <b>0%</b> (0.0 MB / {fmt_mb(total_up_bytes)})",
     )
-    # 1) Upload all .ts segments first
     run_rclone(["--exclude", "*.m3u8"], "Uploading Video/Audio Segments")
-    # 2) Upload .m3u8 playlists last
     run_rclone(["--include", "*.m3u8"], "Uploading Playlists")
 
 
@@ -753,7 +750,7 @@ def main():
         done_items = []
         done_q = []
 
-        # 2A: Extract each audio track once (copied, exact 0s PTS sync for instant audio)
+        # 2A: Extract each audio track once
         for t in audio_tracks:
             step_idx += 1
             a_idx = t["a_idx"]
@@ -807,7 +804,7 @@ def main():
                 + f"✅ {', '.join(done_items)}",
             )
 
-        # 2B: Generate Video-Only variants (-an) with matching 0s PTS sync
+        # 2B: Generate Video-Only variants (-an)
         has_audio = len(audio_tracks) > 0
         for idx, p in enumerate(selected, start=1):
             step_idx += 1
@@ -895,8 +892,8 @@ def main():
             raise RuntimeError("No HLS files were produced")
 
         dst_used = get_bucket_bytes(dst_s3, dst_acc["bucket_name"])
-        same_bucket = src_acc["id"] == dst_acc["id"]
-        projected = (dst_used - orig_size + hls_size) if same_bucket else (dst_used + hls_size)
+        # Peak space check: source MP4 is only deleted AFTER upload finishes
+        projected = dst_used + hls_size
 
         if projected > BUCKET_SAFE_BYTES:
             fb_acc, fb_s3, fb_used = find_fallback_b2_account(dst_acc["id"], hls_size)
@@ -936,7 +933,8 @@ def main():
             old_status = f"Kept ({e})"
 
         q_list = ", ".join(done_q)
-        free_gb = max(0.0, 10.0 - (projected / (1024 ** 3)))
+        final_used = max(0, projected - orig_size) if src_acc["id"] == dst_acc["id"] else projected
+        free_gb = max(0.0, 10.0 - (final_used / (1024 ** 3)))
 
         if audio_tracks:
             a_labels = []
