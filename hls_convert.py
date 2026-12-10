@@ -522,53 +522,94 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
         raise RuntimeError(f"FFmpeg failed ({step_label}): " + " | ".join(tail_logs[-5:]))
 
 
-def download_file_b2_native(src_acc, file_key, local_mp4, status_msg_id, header):
-    auth_str = base64.b64encode(f"{src_acc['key_id']}:{src_acc['app_key']}".encode("utf-8")).decode("utf-8")
-    auth_res = requests.get(
-        "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
-        headers={"Authorization": f"Basic {auth_str}"},
-        timeout=20,
-    )
-    if auth_res.status_code != 200:
-        raise RuntimeError(f"B2 Native Auth failed ({auth_res.status_code}): {auth_res.text[:200]}")
+def download_file_via_worker(active_worker_url, app_secret, src_b2_id, file_key, local_mp4, status_msg_id, header):
+    """Strict Cloudflare Worker download with Range-resume retries (Zero direct B2 hits)."""
+    if not active_worker_url or not app_secret:
+        raise RuntimeError("Missing STREAM_WORKER_URL or APP_SECRET (Cloudflare Worker download required)")
 
-    auth_data = auth_res.json()
-    dl_base = auth_data["downloadUrl"].rstrip("/")
-    token = auth_data["authorizationToken"]
-    encoded_key = "/".join(quote(part, safe="") for part in file_key.split("/"))
-    dl_url = f"{dl_base}/file/{src_acc['bucket_name']}/{encoded_key}"
+    max_attempts = 5
+    total_dl = 0
+    last_err = None
 
-    with requests.get(dl_url, headers={"Authorization": token}, stream=True, timeout=180) as r:
-        if r.status_code != 200:
-            raise RuntimeError(f"B2 Native Download failed ({r.status_code}): {r.text[:250]}")
-        total_dl = int(r.headers.get("content-length") or 0)
-        done_dl = 0
-        last_edit = 0.0
-        with open(local_mp4, "wb") as f:
-            for chunk in r.iter_content(chunk_size=1024 * 1024):
-                if not chunk:
-                    continue
-                f.write(chunk)
-                done_dl += len(chunk)
-                now = time.time()
-                if now - last_edit >= 5:
-                    if total_dl > 0:
-                        pct = min(99, int((done_dl / total_dl) * 100))
-                        edit_tg(
-                            status_msg_id,
-                            header
-                            + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b>\n"
-                            + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> ({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
-                        )
-                    else:
-                        edit_tg(
-                            status_msg_id,
-                            header + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b> ({fmt_mb(done_dl)})",
-                        )
-                    last_edit = now
+    for attempt in range(1, max_attempts + 1):
+        try:
+            tok_res = requests.get(
+                f"{active_worker_url}/get-token",
+                params={"file": f"{src_b2_id}/{file_key}"},
+                headers={"X-App-Key": app_secret},
+                timeout=25,
+            )
+            if tok_res.status_code != 200:
+                raise RuntimeError(f"Worker /get-token failed ({tok_res.status_code}): {tok_res.text[:200]}")
 
-    if not os.path.exists(local_mp4) or os.path.getsize(local_mp4) == 0:
-        raise RuntimeError("B2 Native Download produced an empty file")
+            dl_url = (tok_res.json() or {}).get("url")
+            if not dl_url:
+                raise RuntimeError("Worker /get-token returned empty URL")
+
+            existing = os.path.getsize(local_mp4) if os.path.exists(local_mp4) else 0
+            req_headers = {}
+            if existing > 0:
+                req_headers["Range"] = f"bytes={existing}-"
+
+            with requests.get(dl_url, headers=req_headers, stream=True, timeout=180) as r:
+                if r.status_code == 416 and existing > 0 and (total_dl == 0 or existing >= total_dl):
+                    return
+                if r.status_code not in (200, 206):
+                    raise RuntimeError(f"Cloudflare Worker download failed ({r.status_code}): {r.text[:200]}")
+
+                if r.status_code == 206:
+                    cr = r.headers.get("content-range", "")
+                    if "/" in cr:
+                        try:
+                            total_dl = int(cr.split("/")[-1])
+                        except Exception:
+                            pass
+                    mode = "ab"
+                    done_dl = existing
+                else:
+                    total_dl = int(r.headers.get("content-length") or 0)
+                    mode = "wb"
+                    done_dl = 0
+
+                last_edit = 0.0
+                with open(local_mp4, mode) as f:
+                    for chunk in r.iter_content(chunk_size=1024 * 1024):
+                        if not chunk:
+                            continue
+                        f.write(chunk)
+                        done_dl += len(chunk)
+                        now = time.time()
+                        if now - last_edit >= 5:
+                            if total_dl > 0:
+                                pct = min(99, int((done_dl / total_dl) * 100))
+                                edit_tg(
+                                    status_msg_id,
+                                    header
+                                    + f"{next_spinner()} <b>Step 1/3: Downloading (Cloudflare)...</b>\n"
+                                    + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> ({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
+                                )
+                            else:
+                                edit_tg(
+                                    status_msg_id,
+                                    header
+                                    + f"{next_spinner()} <b>Step 1/3: Downloading (Cloudflare)...</b> ({fmt_mb(done_dl)})",
+                                )
+                            last_edit = now
+
+            final_size = os.path.getsize(local_mp4) if os.path.exists(local_mp4) else 0
+            if final_size <= 0:
+                raise RuntimeError("Cloudflare Worker download produced an empty file")
+            if total_dl > 0 and final_size < total_dl:
+                raise RuntimeError(f"Incomplete download ({fmt_mb(final_size)} / {fmt_mb(total_dl)})")
+            return
+
+        except Exception as e:
+            last_err = e
+            print(f"Cloudflare download attempt {attempt}/{max_attempts} failed: {e}")
+            if attempt < max_attempts:
+                time.sleep(3 * attempt)
+
+    raise RuntimeError(f"Cloudflare Worker download failed after {max_attempts} attempts: {last_err}")
 
 
 def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total_up_bytes):
@@ -662,64 +703,15 @@ def main():
         out_dir = "work/hls"
         os.makedirs(out_dir, exist_ok=True)
 
-        # ---------------- Step 1: Download ----------------
+        # ---------------- Step 1: Strict Cloudflare Worker Download ----------------
         edit_tg(
             status_msg_id,
-            header + f"{next_spinner()} <b>Step 1/3: Downloading...</b>\n<code>{make_bar(0)}</code> <b>0%</b>",
+            header + f"{next_spinner()} <b>Step 1/3: Downloading (Cloudflare)...</b>\n<code>{make_bar(0)}</code> <b>0%</b>",
         )
 
-        downloaded = False
-        if active_worker_url and APP_SECRET:
-            try:
-                tok_res = requests.get(
-                    f"{active_worker_url}/get-token",
-                    params={"file": f"{src_acc['id']}/{FILE_KEY}"},
-                    headers={"X-App-Key": APP_SECRET},
-                    timeout=20,
-                )
-                if tok_res.status_code == 200:
-                    dl_url = tok_res.json().get("url")
-                    if dl_url:
-                        with requests.get(dl_url, stream=True, timeout=180) as r:
-                            if r.status_code == 200:
-                                total_dl = int(r.headers.get("content-length") or 0)
-                                done_dl = 0
-                                last_dl_edit = 0.0
-                                with open(local_mp4, "wb") as f:
-                                    for chunk in r.iter_content(chunk_size=1024 * 1024):
-                                        if not chunk:
-                                            continue
-                                        f.write(chunk)
-                                        done_dl += len(chunk)
-                                        now = time.time()
-                                        if now - last_dl_edit >= 5:
-                                            if total_dl > 0:
-                                                dl_pct = min(99, int((done_dl / total_dl) * 100))
-                                                edit_tg(
-                                                    status_msg_id,
-                                                    header
-                                                    + f"{next_spinner()} <b>Step 1/3: Downloading...</b>\n"
-                                                    + f"<code>{make_bar(dl_pct)}</code> <b>{dl_pct}%</b> "
-                                                    + f"({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
-                                                )
-                                            else:
-                                                edit_tg(
-                                                    status_msg_id,
-                                                    header
-                                                    + f"{next_spinner()} <b>Step 1/3: Downloading...</b> ({fmt_mb(done_dl)})",
-                                                )
-                                            last_dl_edit = now
-
-                                if total_dl > 0 and os.path.getsize(local_mp4) != total_dl:
-                                    print("Worker download incomplete, falling back to B2 Native")
-                                    downloaded = False
-                                else:
-                                    downloaded = True
-            except Exception as e:
-                print("Worker download fallback to B2 Native:", e)
-
-        if not downloaded:
-            download_file_b2_native(src_acc, FILE_KEY, local_mp4, status_msg_id, header)
+        download_file_via_worker(
+            active_worker_url, APP_SECRET, src_acc["id"], FILE_KEY, local_mp4, status_msg_id, header
+        )
 
         orig_size = os.path.getsize(local_mp4)
         if orig_size <= 0:
