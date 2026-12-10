@@ -522,55 +522,53 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
         raise RuntimeError(f"FFmpeg failed ({step_label}): " + " | ".join(tail_logs[-5:]))
 
 
-def download_file_rclone(src_acc, file_key, local_mp4, status_msg_id, header):
-    r_env = os.environ.copy()
-    r_env["RCLONE_CONFIG_B2SRC_TYPE"] = "b2"
-    r_env["RCLONE_CONFIG_B2SRC_ACCOUNT"] = src_acc["key_id"]
-    r_env["RCLONE_CONFIG_B2SRC_KEY"] = src_acc["app_key"]
+def download_file_b2_native(src_acc, file_key, local_mp4, status_msg_id, header):
+    auth_str = base64.b64encode(f"{src_acc['key_id']}:{src_acc['app_key']}".encode("utf-8")).decode("utf-8")
+    auth_res = requests.get(
+        "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+        headers={"Authorization": f"Basic {auth_str}"},
+        timeout=20,
+    )
+    if auth_res.status_code != 200:
+        raise RuntimeError(f"B2 Native Auth failed ({auth_res.status_code}): {auth_res.text[:200]}")
 
-    remote_src = f"b2src:{src_acc['bucket_name']}/{file_key}"
-    cmd = [
-        "rclone", "copyto", remote_src, local_mp4,
-        "--retries", "5",
-        "--low-level-retries", "10",
-        "--stats", "5s",
-        "--use-json-log",
-    ]
-    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, env=r_env)
-    last_edit = 0.0
-    tail = []
-    for raw in proc.stdout:
-        line = raw.strip()
-        if not line:
-            continue
-        tail.append(line)
-        if len(tail) > 20:
-            tail.pop(0)
-        now = time.time()
-        if now - last_edit >= 5:
-            try:
-                data = json.loads(line)
-                stats = data.get("stats") or {}
-                done_b = int(stats.get("bytes") or 0)
-                total_b = int(stats.get("totalBytes") or 0)
-                if total_b > 0:
-                    pct = min(99, int((done_b / total_b) * 100))
-                    edit_tg(
-                        status_msg_id,
-                        header
-                        + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b>\n"
-                        + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> ({fmt_mb(done_b)} / {fmt_mb(total_b)})",
-                    )
-                else:
-                    edit_tg(
-                        status_msg_id,
-                        header + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b> ({fmt_mb(done_b)})",
-                    )
-                last_edit = now
-            except Exception:
-                pass
-    if proc.wait() != 0:
-        raise RuntimeError("B2 Native Download failed: " + " | ".join(tail[-3:]))
+    auth_data = auth_res.json()
+    dl_base = auth_data["downloadUrl"].rstrip("/")
+    token = auth_data["authorizationToken"]
+    encoded_key = "/".join(quote(part, safe="") for part in file_key.split("/"))
+    dl_url = f"{dl_base}/file/{src_acc['bucket_name']}/{encoded_key}"
+
+    with requests.get(dl_url, headers={"Authorization": token}, stream=True, timeout=180) as r:
+        if r.status_code != 200:
+            raise RuntimeError(f"B2 Native Download failed ({r.status_code}): {r.text[:250]}")
+        total_dl = int(r.headers.get("content-length") or 0)
+        done_dl = 0
+        last_edit = 0.0
+        with open(local_mp4, "wb") as f:
+            for chunk in r.iter_content(chunk_size=1024 * 1024):
+                if not chunk:
+                    continue
+                f.write(chunk)
+                done_dl += len(chunk)
+                now = time.time()
+                if now - last_edit >= 5:
+                    if total_dl > 0:
+                        pct = min(99, int((done_dl / total_dl) * 100))
+                        edit_tg(
+                            status_msg_id,
+                            header
+                            + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b>\n"
+                            + f"<code>{make_bar(pct)}</code> <b>{pct}%</b> ({fmt_mb(done_dl)} / {fmt_mb(total_dl)})",
+                        )
+                    else:
+                        edit_tg(
+                            status_msg_id,
+                            header + f"{next_spinner()} <b>Step 1/3: Downloading (B2 Native)...</b> ({fmt_mb(done_dl)})",
+                        )
+                    last_edit = now
+
+    if not os.path.exists(local_mp4) or os.path.getsize(local_mp4) == 0:
+        raise RuntimeError("B2 Native Download produced an empty file")
 
 
 def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total_up_bytes):
@@ -713,15 +711,15 @@ def main():
                                             last_dl_edit = now
 
                                 if total_dl > 0 and os.path.getsize(local_mp4) != total_dl:
-                                    print("Worker download incomplete, falling back to rclone B2 Native")
+                                    print("Worker download incomplete, falling back to B2 Native")
                                     downloaded = False
                                 else:
                                     downloaded = True
             except Exception as e:
-                print("Worker download fallback to rclone B2 Native:", e)
+                print("Worker download fallback to B2 Native:", e)
 
         if not downloaded:
-            download_file_rclone(src_acc, FILE_KEY, local_mp4, status_msg_id, header)
+            download_file_b2_native(src_acc, FILE_KEY, local_mp4, status_msg_id, header)
 
         orig_size = os.path.getsize(local_mp4)
         if orig_size <= 0:
