@@ -791,6 +791,7 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
             "--retries-sleep", "3s",
             "--b2-hard-delete",
             "--stats", "5s",
+            "--stats-log-level", "NOTICE",
             "--use-json-log",
             *extra_args,
         ]
