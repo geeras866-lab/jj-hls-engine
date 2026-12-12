@@ -28,6 +28,8 @@ AUTO_MODE = os.environ.get("AUTO_MODE", "0").strip() == "1"
 BUCKET_LIMIT_BYTES = 10.0 * (1024 ** 3)
 BUCKET_SAFE_BYTES = 9.85 * (1024 ** 3)
 
+HLS_SEG_SECONDS = 6
+
 PROFILES = [
     {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1600, "min_short": 960, "v_bitrate": "1600k", "bw": 1750000},
     {"name": "720p",            "max_w": 1280, "max_h": 720,  "min_long": 1100, "min_short": 650, "v_bitrate": "950k",  "bw": 1060000},
@@ -36,6 +38,20 @@ PROFILES = [
 ]
 
 DOLBY_CODECS = ("ac3", "eac3", "truehd", "dts")
+TS_COPY_AUDIO_CODECS = ("aac", "ac3", "eac3", "mp3", "mp2")
+
+LANG_MAP = {
+    "tel": "Telugu", "te": "Telugu", "telugu": "Telugu",
+    "hin": "Hindi", "hi": "Hindi", "hindi": "Hindi",
+    "tam": "Tamil", "ta": "Tamil", "tamil": "Tamil",
+    "eng": "English", "en": "English", "english": "English",
+    "mal": "Malayalam", "ml": "Malayalam", "malayalam": "Malayalam",
+    "kan": "Kannada", "kn": "Kannada", "kannada": "Kannada",
+    "ben": "Bengali", "bn": "Bengali", "bengali": "Bengali",
+    "mar": "Marathi", "mr": "Marathi", "marathi": "Marathi",
+    "jpn": "Japanese", "ja": "Japanese", "japanese": "Japanese",
+    "kor": "Korean", "ko": "Korean", "korean": "Korean",
+}
 
 SPINNER_FRAMES = ["⠋", "⠙", "⠹", "⠸", "⠼", "⠴", "⠦", "⠧", "⠇", "⠏"]
 _spin_idx = 0
@@ -56,6 +72,13 @@ def make_bar(pct, length=10):
 
 def fmt_mb(b):
     return f"{b / (1024 * 1024):.1f} MB"
+
+
+def double_bitrate(br_str):
+    s = str(br_str).strip().lower()
+    if s.endswith("k") and s[:-1].isdigit():
+        return f"{int(s[:-1]) * 2}k"
+    return br_str
 
 
 def send_tg(text):
@@ -377,7 +400,8 @@ def find_fallback_b2_account(exclude_id, needed_bytes):
     return best_acc, best_s3, best_used
 
 
-def permanent_delete_s3_object(s3, bucket, key, acc=None):
+def permanent_delete_b2_file(s3, bucket, key, acc=None):
+    # 1. Native B2 API delete (wipes all versions & hide markers permanently)
     if acc and acc.get("key_id") and acc.get("app_key"):
         try:
             auth_str = base64.b64encode(f"{acc['key_id']}:{acc['app_key']}".encode("utf-8")).decode("utf-8")
@@ -442,6 +466,7 @@ def permanent_delete_s3_object(s3, bucket, key, acc=None):
         except Exception as e:
             print("Native B2 delete fallback to S3:", e)
 
+    # 2. Fallback S3 versioned delete
     deleted = 0
     try:
         for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=key):
@@ -459,6 +484,39 @@ def permanent_delete_s3_object(s3, bucket, key, acc=None):
         s3.delete_object(Bucket=bucket, Key=key)
 
 
+def build_clean_audio_label(lang_code, raw_title, codec, channels, a_idx):
+    lang_low = (lang_code or "").strip().lower()
+    title_low = (raw_title or "").strip().lower()
+
+    lang_name = LANG_MAP.get(lang_low, "")
+    if not lang_name:
+        for k, v in LANG_MAP.items():
+            if len(k) >= 4 and k in title_low:
+                lang_name = v
+                break
+
+    if not lang_name:
+        lang_name = lang_low.upper() if (lang_low and lang_low != "und") else f"Audio {a_idx + 1}"
+
+    codec_tag = ""
+    if "atmos" in title_low:
+        codec_tag = "Atmos"
+    elif codec == "eac3":
+        codec_tag = "DD+"
+    elif codec == "ac3":
+        codec_tag = "DD"
+    elif codec == "dts":
+        codec_tag = "DTS"
+    elif codec == "truehd":
+        codec_tag = "TrueHD"
+    elif codec == "aac":
+        codec_tag = "AAC"
+
+    ch_tag = "7.1" if channels >= 8 else ("5.1" if channels >= 6 else ("2.0" if channels == 2 else ""))
+    tech = " ".join(x for x in (codec_tag, ch_tag) if x).strip()
+    return f"{lang_name} - {tech}" if tech else lang_name
+
+
 def probe_video(path):
     cmd = ["ffprobe", "-v", "error", "-show_format", "-show_streams", "-of", "json", path]
     data = json.loads(subprocess.check_output(cmd).decode("utf-8", "ignore"))
@@ -474,6 +532,7 @@ def probe_video(path):
     height = 0
     v_codec = ""
     pix_fmt = ""
+    v_start = 0.0
     audio_tracks = []
 
     for s in streams:
@@ -485,6 +544,10 @@ def probe_video(path):
                 width, height = w, h
                 v_codec = (s.get("codec_name") or "").lower()
                 pix_fmt = (s.get("pix_fmt") or "").lower()
+                try:
+                    v_start = float(s.get("start_time") or 0.0)
+                except Exception:
+                    v_start = 0.0
             if duration <= 0 and s.get("duration"):
                 try:
                     duration = float(s["duration"])
@@ -496,20 +559,26 @@ def probe_video(path):
             title = (tags.get("title") or "").strip().replace('"', "")
             codec = (s.get("codec_name") or "").lower()
             channels = int(s.get("channels") or 0)
+            try:
+                a_start = float(s.get("start_time") or 0.0)
+            except Exception:
+                a_start = 0.0
             a_idx = len(audio_tracks)
-            label = title if title else (lang.upper() if lang != "und" else f"Audio {a_idx + 1}")
+            label = build_clean_audio_label(lang, title, codec, channels, a_idx)
             audio_tracks.append({
                 "a_idx": a_idx,
                 "codec": codec,
                 "channels": channels,
-                "lang": lang,
+                "lang": lang if lang else "und",
+                "raw_title": title,
                 "label": label,
+                "start_time": a_start,
             })
 
     if width <= 0 or height <= 0:
         raise RuntimeError("No valid video stream found in source file")
 
-    return width, height, audio_tracks, duration, v_codec, pix_fmt
+    return width, height, audio_tracks, duration, v_codec, pix_fmt, v_start
 
 
 def calc_target_dimensions(src_w, src_h, max_w, max_h, profile_name=""):
@@ -569,17 +638,12 @@ def get_dir_bytes(path):
     return total
 
 
-def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, step_idx, total_steps, done_items):
-    done_txt = f"\n✅ {', '.join(done_items)}" if done_items else ""
-    base_overall = int(((step_idx - 1) / max(1, total_steps)) * 100)
-
+def run_ffmpeg_single_pass(cmd, duration, status_msg_id, header, step_label):
     edit_tg(
         status_msg_id,
         header
-        + f"{next_spinner()} <b>{step_label}</b> ({step_idx}/{total_steps})\n"
-        + f"<code>{make_bar(0)}</code> <b>0%</b>\n\n"
-        + f"📊 <b>Overall</b>\n"
-        + f"<code>{make_bar(base_overall)}</code> <b>{base_overall}%</b>{done_txt}",
+        + f"{next_spinner()} <b>Step 2/3: {step_label}</b>\n"
+        + f"<code>{make_bar(0)}</code> <b>0%</b>",
     )
 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, bufsize=1)
@@ -592,7 +656,7 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
         if not line:
             continue
         tail_logs.append(line)
-        if len(tail_logs) > 25:
+        if len(tail_logs) > 30:
             tail_logs.pop(0)
         if line.startswith("out_time="):
             sec = parse_ffmpeg_time(line.split("=", 1)[1].strip())
@@ -600,20 +664,24 @@ def run_ffmpeg_with_progress(cmd, duration, status_msg_id, header, step_label, s
                 cur_pct = min(99, int((sec / duration) * 100))
             now = time.time()
             if now - last_enc_edit >= 5:
-                overall_pct = int((((step_idx - 1) + (cur_pct / 100.0)) / max(1, total_steps)) * 100)
                 edit_tg(
                     status_msg_id,
                     header
-                    + f"{next_spinner()} <b>{step_label}</b> ({step_idx}/{total_steps})\n"
-                    + f"<code>{make_bar(cur_pct)}</code> <b>{cur_pct}%</b>\n\n"
-                    + f"📊 <b>Overall</b>\n"
-                    + f"<code>{make_bar(overall_pct)}</code> <b>{overall_pct}%</b>{done_txt}",
+                    + f"{next_spinner()} <b>Step 2/3: {step_label}</b>\n"
+                    + f"<code>{make_bar(cur_pct)}</code> <b>{cur_pct}%</b>",
                 )
                 last_enc_edit = now
 
     ret = proc.wait()
     if ret != 0:
-        raise RuntimeError(f"FFmpeg failed ({step_label}): " + " | ".join(tail_logs[-5:]))
+        raise RuntimeError("FFmpeg failed: " + " | ".join(tail_logs[-6:]))
+
+    edit_tg(
+        status_msg_id,
+        header
+        + f"✅ <b>Step 2/3: Converted (Synced HLS)</b>\n"
+        + f"<code>{make_bar(100)}</code> <b>100%</b>",
+    )
 
 
 def download_file_via_worker(active_worker_url, app_secret, src_b2_id, file_key, local_mp4, status_msg_id, header):
@@ -816,7 +884,7 @@ def main():
             + f"<code>{make_bar(100)}</code> <b>100%</b>",
         )
 
-        src_w, src_h, audio_tracks, duration, v_codec, pix_fmt = probe_video(local_mp4)
+        src_w, src_h, audio_tracks, duration, v_codec, pix_fmt, v_start = probe_video(local_mp4)
         long_side = max(src_w, src_h)
         short_side = min(src_w, src_h)
 
@@ -830,142 +898,161 @@ def main():
         if not selected:
             selected = [PROFILES[-1]]
 
-        master_lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-INDEPENDENT-SEGMENTS"]
-        total_steps = len(audio_tracks) + len(selected)
-        step_idx = 0
-        done_items = []
-        done_q = []
+        # Keep original top stream only if H.264 yuv420p and clean start timestamp
+        keep_original_top = (
+            v_codec == "h264"
+            and pix_fmt == "yuv420p"
+            and abs(v_start) <= 0.15
+        )
+
+        # Build single-pass synced FFmpeg command (shared clock across all video qualities + separate audio)
+        video_plans = []
+        encode_plans = []
+        for idx, p in enumerate(selected):
+            pname = p["name"]
+            os.makedirs(os.path.join(out_dir, pname), exist_ok=True)
+            is_copy = (idx == 0 and keep_original_top)
+            if is_copy:
+                out_w, out_h = max(2, (src_w // 2) * 2), max(2, (src_h // 2) * 2)
+            else:
+                out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"], pname)
+            plan = {
+                "v_out_idx": idx,
+                "name": pname,
+                "w": out_w,
+                "h": out_h,
+                "bw": p["bw"],
+                "v_bitrate": p["v_bitrate"],
+                "is_copy": is_copy,
+            }
+            video_plans.append(plan)
+            if not is_copy:
+                encode_plans.append(plan)
 
         for t in audio_tracks:
-            step_idx += 1
-            a_idx = t["a_idx"]
-            a_dir_name = f"audio_{a_idx}"
-            a_dir = os.path.join(out_dir, a_dir_name)
-            os.makedirs(a_dir, exist_ok=True)
+            os.makedirs(os.path.join(out_dir, f"audio_{t['a_idx']}"), exist_ok=True)
 
-            cmd = [
-                "ffmpeg", "-y", "-i", local_mp4,
-                "-map", f"0:a:{a_idx}",
-                "-vn", "-sn", "-dn",
-                "-c:a", "copy",
-                "-avoid_negative_ts", "make_zero",
-                "-muxdelay", "0",
-                "-muxpreload", "0",
-                "-hls_time", "10",
-                "-hls_playlist_type", "vod",
-                "-hls_flags", "independent_segments",
-                "-hls_segment_filename", os.path.join(a_dir, "seg_%03d.ts"),
-                "-progress", "pipe:1",
-                "-nostats",
-                "-loglevel", "error",
-                os.path.join(a_dir, "index.m3u8"),
+        cmd = ["ffmpeg", "-y", "-threads", "0", "-i", local_mp4]
+
+        # Build filter_complex for all encoded video variants (single decode pass!)
+        if len(encode_plans) == 1:
+            ep = encode_plans[0]
+            cmd += [
+                "-filter_complex",
+                f"[0:v:0]scale={ep['w']}:{ep['h']}:flags=fast_bilinear,format=yuv420p[vout0]",
             ]
+            ep["pad"] = "[vout0]"
+        elif len(encode_plans) > 1:
+            n_enc = len(encode_plans)
+            split_outs = "".join(f"[vs{i}]" for i in range(n_enc))
+            parts = [f"[0:v:0]split={n_enc}{split_outs}"]
+            for i, ep in enumerate(encode_plans):
+                pad = f"[vout{i}]"
+                ep["pad"] = pad
+                parts.append(f"[vs{i}]scale={ep['w']}:{ep['h']}:flags=fast_bilinear,format=yuv420p{pad}")
+            cmd += ["-filter_complex", ";".join(parts)]
 
-            run_ffmpeg_with_progress(
-                cmd, duration, status_msg_id, header,
-                f"Copying Audio ({t['label']})", step_idx, total_steps, done_items
-            )
+        # Map & configure video variants
+        has_audio = len(audio_tracks) > 0
+        vsm_entries = []
+        for plan in video_plans:
+            vi = plan["v_out_idx"]
+            if plan["is_copy"]:
+                cmd += ["-map", "0:v:0", f"-c:v:{vi}", "copy"]
+            else:
+                cmd += [
+                    "-map", plan["pad"],
+                    f"-c:v:{vi}", "libx264",
+                    f"-preset:v:{vi}", "ultrafast",
+                    f"-profile:v:{vi}", "main",
+                    f"-b:v:{vi}", plan["v_bitrate"],
+                    f"-maxrate:v:{vi}", plan["v_bitrate"],
+                    f"-bufsize:v:{vi}", double_bitrate(plan["v_bitrate"]),
+                    f"-g:v:{vi}", "48",
+                    f"-keyint_min:v:{vi}", "48",
+                    f"-sc_threshold:v:{vi}", "0",
+                    f"-force_key_frames:v:{vi}", f"expr:gte(t,n_forced*{HLS_SEG_SECONDS})",
+                ]
+            if has_audio:
+                vsm_entries.append(f"v:{vi},agroup:audio,name:{plan['name']}")
+            else:
+                vsm_entries.append(f"v:{vi},name:{plan['name']}")
 
-            a_playlist = os.path.join(a_dir, "index.m3u8")
-            if not os.path.exists(a_playlist) or os.path.getsize(a_playlist) == 0:
+        # Map & configure shared separate audio tracks with exact MKV delay preservation
+        for ai, t in enumerate(audio_tracks):
+            cmd += ["-map", f"0:a:{t['a_idx']}"]
+            delta_ms = int(round((t["start_time"] - v_start) * 1000.0))
+            can_copy = (t["codec"] in TS_COPY_AUDIO_CODECS) and (abs(delta_ms) <= 80)
+
+            if can_copy:
+                cmd += [f"-c:a:{ai}", "copy"]
+            else:
+                af_filters = []
+                if delta_ms > 80:
+                    af_filters.append(f"adelay={delta_ms}:all=1")
+                elif delta_ms < -80:
+                    trim_sec = abs(delta_ms) / 1000.0
+                    af_filters.append(f"atrim=start={trim_sec:.3f},asetpts=PTS-STARTPTS")
+                if af_filters:
+                    cmd += [f"-filter:a:{ai}", ",".join(af_filters)]
+
+                want_dolby = (t["channels"] >= 6) or (t["codec"] in DOLBY_CODECS)
+                if want_dolby:
+                    target_ch = 6 if t["channels"] >= 6 else max(2, t["channels"] or 2)
+                    target_br = "384k" if target_ch >= 6 else "192k"
+                    cmd += [f"-c:a:{ai}", "eac3", f"-ac:a:{ai}", str(target_ch), f"-b:a:{ai}", target_br]
+                else:
+                    cmd += [f"-c:a:{ai}", "aac", f"-b:a:{ai}", "128k"]
+
+            vsm_entries.append(f"a:{ai},agroup:audio,name:audio_{t['a_idx']}")
+
+        cmd += [
+            "-sn", "-dn",
+            "-f", "hls",
+            "-hls_time", str(HLS_SEG_SECONDS),
+            "-hls_playlist_type", "vod",
+            "-hls_flags", "independent_segments",
+            "-var_stream_map", " ".join(vsm_entries),
+            "-hls_segment_filename", os.path.join(out_dir, "%v", "seg_%04d.ts"),
+            "-progress", "pipe:1",
+            "-nostats",
+            "-loglevel", "error",
+            os.path.join(out_dir, "%v", "index.m3u8"),
+        ]
+
+        q_names_preview = ", ".join(p["name"] for p in video_plans)
+        run_ffmpeg_single_pass(
+            cmd, duration, status_msg_id, header,
+            f"Synced Converting ({q_names_preview})..."
+        )
+
+        # Verify all playlists exist & write clean master.m3u8
+        master_lines = ["#EXTM3U", "#EXT-X-VERSION:4", "#EXT-X-INDEPENDENT-SEGMENTS"]
+
+        for t in audio_tracks:
+            a_dir_name = f"audio_{t['a_idx']}"
+            a_pl = os.path.join(out_dir, a_dir_name, "index.m3u8")
+            if not os.path.exists(a_pl) or os.path.getsize(a_pl) == 0:
                 raise RuntimeError(f"FFmpeg produced no audio playlist for {t['label']}")
-
-            is_default = "YES" if a_idx == 0 else "NO"
+            is_default = "YES" if t["a_idx"] == 0 else "NO"
             master_lines.append(
                 f'#EXT-X-MEDIA:TYPE=AUDIO,GROUP-ID="audio",NAME="{t["label"]}",'
                 f'LANGUAGE="{t["lang"]}",DEFAULT={is_default},AUTOSELECT=YES,'
                 f'URI="{a_dir_name}/index.m3u8"'
             )
-            done_items.append(f"Audio:{t['label']}")
 
-            done_overall = int((step_idx / max(1, total_steps)) * 100)
-            edit_tg(
-                status_msg_id,
-                header
-                + f"✅ <b>Done Audio ({t['label']})</b> ({step_idx}/{total_steps})\n"
-                + f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
-                + f"📊 <b>Overall</b>\n"
-                + f"<code>{make_bar(done_overall)}</code> <b>{done_overall}%</b>\n"
-                + f"✅ {', '.join(done_items)}",
-            )
-
-        has_audio = len(audio_tracks) > 0
-        for idx, p in enumerate(selected, start=1):
-            step_idx += 1
-            pname = p["name"]
-            out_w, out_h = calc_target_dimensions(src_w, src_h, p["max_w"], p["max_h"], pname)
-
-            keep_original_top = (
-                idx == 1
-                and v_codec == "h264"
-                and pix_fmt == "yuv420p"
-            )
-            action_label = "Direct Copying" if keep_original_top else "Encoding"
-
-            p_dir = os.path.join(out_dir, pname)
-            os.makedirs(p_dir, exist_ok=True)
-
-            if keep_original_top:
-                out_w, out_h = max(2, (src_w // 2) * 2), max(2, (src_h // 2) * 2)
-                cmd = [
-                    "ffmpeg", "-y", "-i", local_mp4,
-                    "-map", "0:v:0",
-                    "-an", "-sn", "-dn",
-                    "-c:v", "copy",
-                ]
-            else:
-                vf_filter = f"scale={out_w}:{out_h}:flags=fast_bilinear,format=yuv420p"
-                cmd = [
-                    "ffmpeg", "-y", "-threads", "0", "-i", local_mp4,
-                    "-map", "0:v:0",
-                    "-an", "-sn", "-dn",
-                    "-vf", vf_filter,
-                    "-c:v", "libx264", "-preset", "ultrafast", "-profile:v", "main",
-                    "-b:v", p["v_bitrate"], "-maxrate", p["v_bitrate"], "-bufsize", p["v_bitrate"],
-                    "-g", "48", "-keyint_min", "48", "-sc_threshold", "0",
-                ]
-
-            cmd += [
-                "-avoid_negative_ts", "make_zero",
-                "-muxdelay", "0",
-                "-muxpreload", "0",
-                "-hls_time", "10",
-                "-hls_playlist_type", "vod",
-                "-hls_flags", "independent_segments",
-                "-hls_segment_filename", os.path.join(p_dir, "seg_%03d.ts"),
-                "-progress", "pipe:1",
-                "-nostats",
-                "-loglevel", "error",
-                os.path.join(p_dir, "index.m3u8"),
-            ]
-
-            run_ffmpeg_with_progress(
-                cmd, duration, status_msg_id, header,
-                f"{action_label} {pname}", step_idx, total_steps, done_items
-            )
-
-            playlist_path = os.path.join(p_dir, "index.m3u8")
-            if not os.path.exists(playlist_path) or os.path.getsize(playlist_path) == 0:
-                raise RuntimeError(f"FFmpeg produced no playlist for {pname}")
-
+        done_q = []
+        for plan in video_plans:
+            pname = plan["name"]
+            v_pl = os.path.join(out_dir, pname, "index.m3u8")
+            if not os.path.exists(v_pl) or os.path.getsize(v_pl) == 0:
+                raise RuntimeError(f"FFmpeg produced no video playlist for {pname}")
             audio_attr = ',AUDIO="audio"' if has_audio else ""
             master_lines.append(
-                f'#EXT-X-STREAM-INF:BANDWIDTH={p["bw"]},RESOLUTION={out_w}x{out_h},NAME="{pname}"{audio_attr}'
+                f'#EXT-X-STREAM-INF:BANDWIDTH={plan["bw"]},RESOLUTION={plan["w"]}x{plan["h"]},NAME="{pname}"{audio_attr}'
             )
             master_lines.append(f"{pname}/index.m3u8")
             done_q.append(pname)
-            done_items.append(pname)
-
-            done_overall = int((step_idx / max(1, total_steps)) * 100)
-            edit_tg(
-                status_msg_id,
-                header
-                + f"✅ <b>Done {pname}</b> ({step_idx}/{total_steps})\n"
-                + f"<code>{make_bar(100)}</code> <b>100%</b>\n\n"
-                + f"📊 <b>Overall</b>\n"
-                + f"<code>{make_bar(done_overall)}</code> <b>{done_overall}%</b>\n"
-                + f"✅ {', '.join(done_items)}",
-            )
 
         with open(os.path.join(out_dir, "master.m3u8"), "w", encoding="utf-8") as f:
             f.write("\n".join(master_lines) + "\n")
@@ -1009,7 +1096,7 @@ def main():
 
         old_status = "Permanently Deleted"
         try:
-            permanent_delete_s3_object(src_s3, src_acc["bucket_name"], FILE_KEY, src_acc)
+            permanent_delete_b2_file(src_s3, src_acc["bucket_name"], FILE_KEY, src_acc)
         except Exception as e:
             print("Delete old MP4 warning:", e)
             old_status = f"Kept ({e})"
@@ -1019,11 +1106,7 @@ def main():
         free_gb = max(0.0, 10.0 - (final_used / (1024 ** 3)))
 
         if audio_tracks:
-            a_labels = []
-            for t in audio_tracks:
-                tag = "Dolby" if t["codec"] in DOLBY_CODECS else t["codec"].upper()
-                a_labels.append(f"{t['label']} ({tag})")
-            audio_note = ", ".join(a_labels) + " — Shared Separate Audio"
+            audio_note = ", ".join(t["label"] for t in audio_tracks) + " — Shared Synced Audio"
         else:
             audio_note = "No audio"
 
