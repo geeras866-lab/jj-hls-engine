@@ -28,7 +28,7 @@ AUTO_MODE = os.environ.get("AUTO_MODE", "0").strip() == "1"
 BUCKET_LIMIT_BYTES = 10.0 * (1024 ** 3)
 BUCKET_SAFE_BYTES = 9.85 * (1024 ** 3)
 
-HLS_SEG_SECONDS = 6
+HLS_SEG_SECONDS = 10
 
 PROFILES = [
     {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1600, "min_short": 960, "v_bitrate": "1600k", "bw": 1750000},
@@ -784,8 +784,9 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
     def run_rclone(extra_args, label):
         cmd = [
             "rclone", "copy", out_dir, remote_dest,
-            "--transfers", "8",
-            "--checkers", "6",
+            "--transfers", "32",
+            "--checkers", "16",
+            "--no-traverse",
             "--retries", "20",
             "--low-level-retries", "30",
             "--retries-sleep", "3s",
@@ -899,7 +900,7 @@ def main():
         if not selected:
             selected = [PROFILES[-1]]
 
-        # Always encode 1080p cleanly at 1600k with 6s keyframes (no 4G freeze + 40% less B2 space)
+        # Always encode 1080p cleanly at 1600k (no 4G freeze + 40% less B2 space)
         keep_original_top = False
 
         # Build single-pass synced FFmpeg command (shared clock across all video qualities + separate audio)
@@ -949,7 +950,7 @@ def main():
                 parts.append(f"[vs{i}]scale={ep['w']}:{ep['h']}:flags=fast_bilinear,format=yuv420p{pad}")
             cmd += ["-filter_complex", ";".join(parts)]
 
-        # Map & configure video variants
+        # Map & configure video variants (fast ultrafast + fixed GOP, no slow per-frame expr)
         has_audio = len(audio_tracks) > 0
         vsm_entries = []
         for plan in video_plans:
@@ -965,10 +966,9 @@ def main():
                     f"-b:v:{vi}", plan["v_bitrate"],
                     f"-maxrate:v:{vi}", plan["v_bitrate"],
                     f"-bufsize:v:{vi}", double_bitrate(plan["v_bitrate"]),
-                    f"-g:v:{vi}", "48",
-                    f"-keyint_min:v:{vi}", "48",
+                    f"-g:v:{vi}", "120",
+                    f"-keyint_min:v:{vi}", "120",
                     f"-sc_threshold:v:{vi}", "0",
-                    f"-force_key_frames:v:{vi}", f"expr:gte(t,n_forced*{HLS_SEG_SECONDS})",
                 ]
             if has_audio:
                 vsm_entries.append(f"v:{vi},agroup:audio,name:{plan['name']}")
