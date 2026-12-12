@@ -176,10 +176,6 @@ def update_media_records_with_hls(old_b2_id, old_file_key, new_stream_id, dst_bu
     updated_hits = []
     stores = get_all_supabase_stores()
 
-    patch_payload = {col: new_stream_id}
-    if audio_badge:
-        patch_payload["audio_badge"] = audio_badge
-
     for st in stores:
         for table in ("movies", "episodes"):
             for col in ("stream_url_1", "stream_url_2"):
@@ -381,7 +377,71 @@ def find_fallback_b2_account(exclude_id, needed_bytes):
     return best_acc, best_s3, best_used
 
 
-def permanent_delete_s3_object(s3, bucket, key):
+def permanent_delete_s3_object(s3, bucket, key, acc=None):
+    if acc and acc.get("key_id") and acc.get("app_key"):
+        try:
+            auth_str = base64.b64encode(f"{acc['key_id']}:{acc['app_key']}".encode("utf-8")).decode("utf-8")
+            ar = requests.get(
+                "https://api.backblazeb2.com/b2api/v2/b2_authorize_account",
+                headers={"Authorization": f"Basic {auth_str}"},
+                timeout=20,
+            )
+            ar.raise_for_status()
+            auth = ar.json()
+            api_url = auth["apiUrl"]
+            token = auth["authorizationToken"]
+            bucket_id = (auth.get("allowed") or {}).get("bucketId") or ""
+
+            if not bucket_id:
+                br = requests.post(
+                    f"{api_url}/b2api/v2/b2_list_buckets",
+                    headers={"Authorization": token, "Content-Type": "application/json"},
+                    json={"accountId": auth["accountId"], "bucketName": bucket},
+                    timeout=20,
+                )
+                br.raise_for_status()
+                for b in br.json().get("buckets") or []:
+                    if b.get("bucketName") == bucket:
+                        bucket_id = b.get("bucketId") or ""
+                        break
+
+            if bucket_id:
+                start_name = None
+                start_id = None
+                while True:
+                    body = {"bucketId": bucket_id, "prefix": key, "maxFileCount": 1000}
+                    if start_name:
+                        body["startFileName"] = start_name
+                    if start_id:
+                        body["startFileId"] = start_id
+
+                    lr = requests.post(
+                        f"{api_url}/b2api/v2/b2_list_file_versions",
+                        headers={"Authorization": token, "Content-Type": "application/json"},
+                        json=body,
+                        timeout=25,
+                    )
+                    lr.raise_for_status()
+                    data = lr.json()
+                    for f in data.get("files") or []:
+                        if f.get("fileName") == key and f.get("fileId"):
+                            dr = requests.post(
+                                f"{api_url}/b2api/v2/b2_delete_file_version",
+                                headers={"Authorization": token, "Content-Type": "application/json"},
+                                json={"fileName": f["fileName"], "fileId": f["fileId"]},
+                                timeout=15,
+                            )
+                            if dr.status_code not in (200, 400):
+                                raise RuntimeError(f"b2_delete_file_version failed ({dr.status_code}): {dr.text}")
+
+                    if not data.get("nextFileName"):
+                        break
+                    start_name = data["nextFileName"]
+                    start_id = data.get("nextFileId")
+                return
+        except Exception as e:
+            print("Native B2 delete fallback to S3:", e)
+
     deleted = 0
     try:
         for page in s3.get_paginator("list_object_versions").paginate(Bucket=bucket, Prefix=key):
@@ -949,7 +1009,7 @@ def main():
 
         old_status = "Permanently Deleted"
         try:
-            permanent_delete_s3_object(src_s3, src_acc["bucket_name"], FILE_KEY)
+            permanent_delete_s3_object(src_s3, src_acc["bucket_name"], FILE_KEY, src_acc)
         except Exception as e:
             print("Delete old MP4 warning:", e)
             old_status = f"Kept ({e})"
