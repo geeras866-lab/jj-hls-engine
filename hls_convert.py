@@ -28,7 +28,7 @@ AUTO_MODE = os.environ.get("AUTO_MODE", "0").strip() == "1"
 BUCKET_LIMIT_BYTES = 10.0 * (1024 ** 3)
 BUCKET_SAFE_BYTES = 9.85 * (1024 ** 3)
 
-HLS_SEG_SECONDS = 10
+HLS_SEG_SECONDS = 6
 
 PROFILES = [
     {"name": "1080p",           "max_w": 1920, "max_h": 1080, "min_long": 1600, "min_short": 960, "v_bitrate": "1600k", "bw": 1750000},
@@ -784,9 +784,8 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
     def run_rclone(extra_args, label):
         cmd = [
             "rclone", "copy", out_dir, remote_dest,
-            "--transfers", "32",
-            "--checkers", "16",
-            "--no-traverse",
+            "--transfers", "24",
+            "--checkers", "12",
             "--retries", "20",
             "--low-level-retries", "30",
             "--retries-sleep", "3s",
@@ -900,7 +899,7 @@ def main():
         if not selected:
             selected = [PROFILES[-1]]
 
-        # Always encode 1080p cleanly at 1600k (no 4G freeze + 40% less B2 space)
+        # Always encode 1080p cleanly at 1600k with fixed GOP (no 4G freeze + 40% less B2 space)
         keep_original_top = False
 
         # Build single-pass synced FFmpeg command (shared clock across all video qualities + separate audio)
@@ -950,7 +949,7 @@ def main():
                 parts.append(f"[vs{i}]scale={ep['w']}:{ep['h']}:flags=fast_bilinear,format=yuv420p{pad}")
             cmd += ["-filter_complex", ";".join(parts)]
 
-        # Map & configure video variants (fast ultrafast + fixed GOP, no slow per-frame expr)
+        # Map & configure video variants
         has_audio = len(audio_tracks) > 0
         vsm_entries = []
         for plan in video_plans:
