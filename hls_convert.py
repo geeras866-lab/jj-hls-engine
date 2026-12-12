@@ -899,12 +899,8 @@ def main():
         if not selected:
             selected = [PROFILES[-1]]
 
-        # Keep original top stream only if H.264 yuv420p and clean start timestamp
-        keep_original_top = (
-            v_codec == "h264"
-            and pix_fmt == "yuv420p"
-            and abs(v_start) <= 0.15
-        )
+        # Always encode 1080p cleanly at 1600k with 6s keyframes (no 4G freeze + 40% less B2 space)
+        keep_original_top = False
 
         # Build single-pass synced FFmpeg command (shared clock across all video qualities + separate audio)
         video_plans = []
