@@ -1,28 +1,28 @@
-name: Smart HLS Converter
+name: Convert HLS
 
 on:
   workflow_dispatch:
     inputs:
       src_b2_id:
+        description: "Source B2 ID (e.g. b2_1)"
         required: true
-        type: string
       dst_b2_id:
+        description: "Destination B2 ID (e.g. b2_2)"
         required: true
-        type: string
       file_key:
+        description: "File key inside source bucket"
         required: true
-        type: string
       tg_chat_id:
+        description: "Telegram Chat ID"
         required: true
-        type: string
       tg_msg_id:
+        description: "Telegram Status Message ID"
         required: false
         default: ""
-        type: string
       auto_mode:
+        description: "Auto mode (0 or 1)"
         required: false
         default: "0"
-        type: string
 
 jobs:
   convert:
@@ -37,7 +37,7 @@ jobs:
           python-version: "3.11"
 
       - name: Cache Pip, Static FFmpeg & Rclone
-        id: tools-cache
+        id: tool-cache
         uses: actions/cache@v4
         with:
           path: |
@@ -45,55 +45,55 @@ jobs:
             ~/.local/bin/ffmpeg
             ~/.local/bin/ffprobe
             ~/.local/bin/rclone
-          key: hls-env-linux-amd64-v3
+          key: hls-tools-v1-${{ runner.os }}
 
       - name: Install Static FFmpeg, FFprobe & Rclone
-        if: steps.tools-cache.outputs.cache-hit != 'true'
-        shell: bash
+        if: steps.tool-cache.outputs.cache-hit != 'true'
         run: |
-          set -euo pipefail
-          mkdir -p "$HOME/.local/bin"
+          mkdir -p "$HOME/.local/bin" /tmp/hls-tools
+          cd /tmp/hls-tools
 
-          # Static FFmpeg & FFprobe (no apt/library dependencies)
-          curl -fsSL "https://github.com/BtbN/FFmpeg-Builds/releases/download/latest/ffmpeg-master-latest-linux64-gpl.tar.xz" -o /tmp/ffmpeg.tar.xz
-          tar -xf /tmp/ffmpeg.tar.xz -C /tmp
-          cp /tmp/ffmpeg-master-latest-linux64-gpl/bin/ffmpeg "$HOME/.local/bin/ffmpeg"
-          cp /tmp/ffmpeg-master-latest-linux64-gpl/bin/ffprobe "$HOME/.local/bin/ffprobe"
-          chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe"
-          rm -rf /tmp/ffmpeg.tar.xz /tmp/ffmpeg-master-latest-linux64-gpl
+          curl -sSL "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o ffmpeg.tar.xz
+          tar -xf ffmpeg.tar.xz
+          FF_DIR=$(find . -maxdepth 1 -type d -name "ffmpeg-*-amd64-static" | head -n 1)
+          cp "$FF_DIR/ffmpeg" "$FF_DIR/ffprobe" "$HOME/.local/bin/"
 
-          # Static Rclone
-          curl -fsSL "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o /tmp/rclone.zip
-          unzip -q /tmp/rclone.zip -d /tmp/rclone_unzip
-          cp /tmp/rclone_unzip/rclone-*-linux-amd64/rclone "$HOME/.local/bin/rclone"
-          chmod +x "$HOME/.local/bin/rclone"
-          rm -rf /tmp/rclone.zip /tmp/rclone_unzip
+          curl -sSL "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o rclone.zip
+          unzip -q rclone.zip
+          RC_DIR=$(find . -maxdepth 1 -type d -name "rclone-*-linux-amd64" | head -n 1)
+          cp "$RC_DIR/rclone" "$HOME/.local/bin/"
+
+          chmod +x "$HOME/.local/bin/ffmpeg" "$HOME/.local/bin/ffprobe" "$HOME/.local/bin/rclone"
+          rm -rf /tmp/hls-tools
 
       - name: Add Tools to PATH & Verify
-        shell: bash
         run: |
           echo "$HOME/.local/bin" >> "$GITHUB_PATH"
           export PATH="$HOME/.local/bin:$PATH"
-          ffmpeg -version | head -n 1
-          ffprobe -version | head -n 1
-          rclone version | head -n 1
+          ffmpeg -version
+          ffprobe -version
+          rclone version
 
       - name: Install Python dependencies
-        run: pip install -q boto3 requests cryptography
+        run: |
+          python -m pip install --upgrade pip
+          pip install requests boto3 cryptography
 
       - name: Run Smart HLS Conversion
         env:
           SUPABASE_URL: ${{ secrets.SUPABASE_URL }}
           SUPABASE_SERVICE_KEY: ${{ secrets.SUPABASE_SERVICE_KEY }}
           BOT_MASTER_KEY: ${{ secrets.BOT_MASTER_KEY }}
-          STREAM_WORKER_URL: ${{ secrets.STREAM_WORKER_URL }}
           APP_SECRET: ${{ secrets.APP_SECRET }}
+          STREAM_WORKER_URL: ${{ secrets.STREAM_WORKER_URL }}
           TG_BOT_TOKEN: ${{ secrets.TG_BOT_TOKEN }}
           BOT_WEBHOOK_URL: ${{ secrets.BOT_WEBHOOK_URL }}
-          SRC_B2_ID: ${{ github.event.inputs.src_b2_id }}
-          DST_B2_ID: ${{ github.event.inputs.dst_b2_id }}
-          FILE_KEY: ${{ github.event.inputs.file_key }}
-          TG_CHAT_ID: ${{ github.event.inputs.tg_chat_id }}
-          TG_MSG_ID: ${{ github.event.inputs.tg_msg_id }}
-          AUTO_MODE: ${{ github.event.inputs.auto_mode }}
-        run: python hls_convert.py
+          SRC_B2_ID: ${{ github.event.inputs.src_b2_id || env.SRC_B2_ID }}
+          DST_B2_ID: ${{ github.event.inputs.dst_b2_id || env.DST_B2_ID }}
+          FILE_KEY: ${{ github.event.inputs.file_key || env.FILE_KEY }}
+          TG_CHAT_ID: ${{ github.event.inputs.tg_chat_id || env.TG_CHAT_ID }}
+          TG_MSG_ID: ${{ github.event.inputs.tg_msg_id || env.TG_MSG_ID }}
+          AUTO_MODE: ${{ github.event.inputs.auto_mode || env.AUTO_MODE || '0' }}
+        run: |
+          export PATH="$HOME/.local/bin:$PATH"
+          python hls_convert.py
