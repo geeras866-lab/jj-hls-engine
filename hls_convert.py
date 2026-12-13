@@ -784,8 +784,9 @@ def upload_dir_rclone(out_dir, dst_acc, hls_prefix, status_msg_id, header, total
     def run_rclone(extra_args, label):
         cmd = [
             "rclone", "copy", out_dir, remote_dest,
-            "--transfers", "24",
-            "--checkers", "12",
+            "--transfers", "32",
+            "--checkers", "16",
+            "--no-traverse",
             "--retries", "20",
             "--low-level-retries", "30",
             "--retries-sleep", "3s",
@@ -899,7 +900,7 @@ def main():
         if not selected:
             selected = [PROFILES[-1]]
 
-        # Always encode 1080p cleanly at 1600k with fixed GOP (no 4G freeze + 40% less B2 space)
+        # Always encode 1080p cleanly at 1600k with 6s keyframes (no 4G freeze + 40% less B2 space)
         keep_original_top = False
 
         # Build single-pass synced FFmpeg command (shared clock across all video qualities + separate audio)
@@ -965,9 +966,10 @@ def main():
                     f"-b:v:{vi}", plan["v_bitrate"],
                     f"-maxrate:v:{vi}", plan["v_bitrate"],
                     f"-bufsize:v:{vi}", double_bitrate(plan["v_bitrate"]),
-                    f"-g:v:{vi}", "120",
-                    f"-keyint_min:v:{vi}", "120",
+                    f"-g:v:{vi}", "48",
+                    f"-keyint_min:v:{vi}", "48",
                     f"-sc_threshold:v:{vi}", "0",
+                    f"-force_key_frames:v:{vi}", f"expr:gte(t,n_forced*{HLS_SEG_SECONDS})",
                 ]
             if has_audio:
                 vsm_entries.append(f"v:{vi},agroup:audio,name:{plan['name']}")
