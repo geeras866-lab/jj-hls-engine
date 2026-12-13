@@ -45,20 +45,39 @@ jobs:
             ~/.local/bin/ffmpeg
             ~/.local/bin/ffprobe
             ~/.local/bin/rclone
-          key: hls-tools-v1-${{ runner.os }}
+          key: hls-tools-v2-${{ runner.os }}
 
       - name: Install Static FFmpeg, FFprobe & Rclone
         if: steps.tool-cache.outputs.cache-hit != 'true'
         run: |
+          set -e
           mkdir -p "$HOME/.local/bin" /tmp/hls-tools
           cd /tmp/hls-tools
 
-          curl -sSL "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" -o ffmpeg.tar.xz
-          tar -xf ffmpeg.tar.xz
-          FF_DIR=$(find . -maxdepth 1 -type d -name "ffmpeg-*-amd64-static" | head -n 1)
-          cp "$FF_DIR/ffmpeg" "$FF_DIR/ffprobe" "$HOME/.local/bin/"
+          FF_OK=0
+          for url in \
+            "https://johnvansickle.com/ffmpeg/releases/ffmpeg-release-amd64-static.tar.xz" \
+            "https://johnvansickle.com/ffmpeg/builds/ffmpeg-git-amd64-static.tar.xz"
+          do
+            if curl -fsSL --retry 3 "$url" -o ffmpeg.tar.xz && xz -t ffmpeg.tar.xz 2>/dev/null; then
+              tar -xf ffmpeg.tar.xz
+              FF_DIR=$(find . -maxdepth 1 -type d -name "ffmpeg-*-amd64-static" | head -n 1)
+              if [ -n "$FF_DIR" ] && [ -f "$FF_DIR/ffmpeg" ] && [ -f "$FF_DIR/ffprobe" ]; then
+                cp "$FF_DIR/ffmpeg" "$FF_DIR/ffprobe" "$HOME/.local/bin/"
+                FF_OK=1
+                break
+              fi
+            fi
+            rm -f ffmpeg.tar.xz
+          done
 
-          curl -sSL "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o rclone.zip
+          if [ "$FF_OK" -ne 1 ]; then
+            sudo apt-get update -y && sudo apt-get install -y ffmpeg
+            cp "$(command -v ffmpeg)" "$(command -v ffprobe)" "$HOME/.local/bin/"
+          fi
+
+          curl -fsSL --retry 3 "https://downloads.rclone.org/rclone-current-linux-amd64.zip" -o rclone.zip
+          unzip -tq rclone.zip >/dev/null
           unzip -q rclone.zip
           RC_DIR=$(find . -maxdepth 1 -type d -name "rclone-*-linux-amd64" | head -n 1)
           cp "$RC_DIR/rclone" "$HOME/.local/bin/"
